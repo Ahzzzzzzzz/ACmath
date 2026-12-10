@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>比赛 · ACmath</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">AC<span>math</span></div>
+    <div id="contest-name" class="sub">…</div>
+    <div class="spacer"></div>
+    <div id="clock" class="clock">--:--:--</div>
+    <div id="clock-label" class="sub"></div>
+    <div id="who" class="who"></div>
+    <a class="btn-link" href="#" id="logout">退出</a>
+  </header>
+
+  <main class="container">
+    <div id="banner"></div>
+
+    <nav class="tabs">
+      <button data-tab="problems" class="active">题目</button>
+      <button data-tab="records">提交记录</button>
+      <button data-tab="board">排行榜</button>
+    </nav>
+
+    <section id="tab-problems">
+      <div id="problems" class="problem-grid"><div class="empty-tip">加载中…</div></div>
+    </section>
+
+    <section id="tab-records" class="hidden">
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>提交时间</th><th>题目</th><th>结果</th><th>提交内容</th></tr></thead>
+            <tbody id="records-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-board" class="hidden">
+      <div class="card board-wrap" id="board"></div>
+    </section>
+  </main>
+
+  <p class="footer-note">ACmath · ICPC 制考研数学训练</p>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="js/common.js"></script>
+  <script src="js/contest.js"></script>
+</body>
+</html>

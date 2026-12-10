@@ -1,0 +1,88 @@
+'use strict';
+
+(async function init() {
+  if (API.token()) location.href = 'contest.html';
+  const listEl = document.getElementById('contest-list');
+  try {
+    const contests = await API.get('/api/contests');
+    if (!contests.length) {
+      listEl.innerHTML = '<div class="empty-tip">暂无比赛，请等待管理员创建。</div>';
+      return;
+    }
+    listEl.innerHTML = contests.map(c => `
+      <div class="contest-card" data-id="${c.id}">
+        ${statusChip(c.status)}
+        <div class="name">${esc(c.name)}</div>
+        <div class="time">${fmtDate(c.start_time)} ～ ${fmtDate(c.end_time)}</div>
+      </div>
+    `).join('');
+    listEl.querySelectorAll('.contest-card').forEach(card => {
+      card.addEventListener('click', () => showLogin(parseInt(card.dataset.id, 10), contests.find(c => c.id === parseInt(card.dataset.id, 10))));
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
+  }
+})();
+
+function showLogin(contestId, contest) {
+  const mask = openModal(`
+    <h2>${esc(contest.name)}</h2>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:12px">${fmtDate(contest.start_time)} ～ ${fmtDate(contest.end_time)}</p>
+    <label>选手密码</label>
+    <input type="password" id="pwd" placeholder="请输入你的选手密码" autocomplete="off">
+    <div class="actions">
+      <button class="btn ghost" id="cancel">取消</button>
+      <button class="btn" id="go">进入比赛</button>
+    </div>
+  `);
+  const pwd = mask.querySelector('#pwd');
+  mask.querySelector('#cancel').addEventListener('click', closeModal);
+  const submit = async () => {
+    const btn = mask.querySelector('#go');
+    btn.disabled = true;
+    try {
+      const data = await API.post('/api/login', { contest_id: contestId, password: pwd.value });
+      API.setToken(data.token);
+      if (data.needs_username) {
+        await askUsername();
+      } else {
+        location.href = 'contest.html';
+      }
+    } catch (err) {
+      toast(err.message, false);
+      btn.disabled = false;
+    }
+  };
+  mask.querySelector('#go').addEventListener('click', submit);
+  pwd.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  setTimeout(() => pwd.focus(), 50);
+}
+
+function askUsername() {
+  return new Promise(resolve => {
+    const mask = openModal(`
+      <h2>设置用户名</h2>
+      <p style="color:var(--muted);font-size:13px">首次登录请设置用户名（不超过 20 个字符，不与其他选手重复，设置后不可修改）。</p>
+      <label>用户名</label>
+      <input type="text" id="uname" placeholder="例如：ZhangSan" maxlength="20" autocomplete="off">
+      <div class="actions">
+        <button class="btn" id="ok">确定</button>
+      </div>
+    `);
+    const input = mask.querySelector('#uname');
+    const ok = mask.querySelector('#ok');
+    ok.addEventListener('click', async () => {
+      try {
+        await API.post('/api/username', { username: input.value });
+        toast('用户名设置成功');
+        closeModal();
+        location.href = 'contest.html';
+        resolve();
+      } catch (err) {
+        toast(err.message, false);
+      }
+    });
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') ok.click(); });
+    setTimeout(() => input.focus(), 50);
+  });
+}

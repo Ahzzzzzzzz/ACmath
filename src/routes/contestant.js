@@ -1,0 +1,128 @@
+'use strict';
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const crypto = require('crypto');
+const db = require('../db');
+const config = require('../config');
+const { requireUser, requireAnyUser } = require('../auth');
+const { computeScoreboard, contestStatus } = require('../scoreboard');
+const { judgeSubmission } = require('../judge');
+
+const router = express.Router();
+
+// 选手提交图片存储
+const submissionUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, config.submissionDir),
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.jpg`)
+  }),
+  limits: { fileSize: 20 * 1024 * 1024 }
+});
+
+// 当前比赛信息 + 我的信息 + 题目列表
+router.get('/contest', requireUser, (req, res) => {
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+  if (!contest) return res.status(404).json({ error: '比赛不存在' });
+  const status = contestStatus(contest);
+  const problems = status === 'upcoming'
+    ? []
+    : db.prepare('SELECT id, letter, title, type, sort_order FROM problems WHERE contest_id = ? ORDER BY sort_order, id').all(contest.id);
+  res.json({
+    contest: {
+      id: contest.id, name: contest.name,
+      start_time: contest.start_time, end_time: contest.end_time,
+      status, server_time: Date.now()
+    },
+    me: { id: req.user.id, username: req.user.username },
+    problems
+  });
+});
+
+// 排行榜（实时数据由 Socket.IO 推送，此接口用于首次加载）
+router.get('/scoreboard', requireUser, (req, res) => {
+  const sb = computeScoreboard(req.user.contest_id);
+  if (!sb) return res.status(404).json({ error: '比赛不存在' });
+  res.json(sb);
+});
+
+// 我的提交记录（赛时不显示判题理由，仅返回时间与判定结果）
+router.get('/submissions/mine', requireUser, (req, res) => {
+  const rows = db.prepare(`
+    SELECT s.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.submit_time, s.judged_time,
+           p.letter, p.title, p.type
+    FROM submissions s JOIN problems p ON p.id = s.problem_id
+    WHERE s.user_id = ? ORDER BY s.submit_time DESC, s.id DESC
+  `).all(req.user.id);
+  res.json(rows);
+});
+
+// 提交：选填题提交文本；大题提交图片（multipart）
+router.post('/submissions', requireUser, submissionUpload.single('image'), (req, res) => {
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+  const status = contestStatus(contest);
+  if (status !== 'running') {
+    return res.status(403).json({ error: status === 'upcoming' ? '比赛尚未开始' : '比赛已结束，无法提交' });
+  }
+  const pid = parseInt(req.body && req.body.problem_id, 10);
+  const problem = db.prepare('SELECT * FROM problems WHERE id = ? AND contest_id = ?').get(pid, contest.id);
+  if (!problem) return res.status(404).json({ error: '题目不存在' });
+
+  let answerText = null, answerImage = null;
+  if (problem.type === 'proof') {
+    if (!req.file) return res.status(400).json({ error: '大题必须上传解答图片' });
+    answerImage = path.basename(req.file.path);
+  } else {
+    const text = String((req.body && req.body.answer_text) || '').trim();
+    if (!text) return res.status(400).json({ error: '请填写答案' });
+    if (text.length > 500) return res.status(400).json({ error: '答案过长（最多 500 字符）' });
+    answerText = text;
+  }
+
+  const now = Date.now();
+  const info = db.prepare(`
+    INSERT INTO submissions (contest_id, problem_id, user_id, answer_text, answer_image, verdict, submit_time)
+    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+  `).run(contest.id, problem.id, req.user.id, answerText, answerImage, now);
+  const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(info.lastInsertRowid);
+
+  const io = req.app.get('io');
+  io.to(`contest:${contest.id}`).emit('submitted', { id: sub.id, user_id: sub.user_id, problem_id: sub.problem_id });
+  io.to('admin').emit('submission-new', { ...sub, username: req.user.username || '' });
+
+  // 异步 AI 判题
+  judgeSubmission(sub.id)
+    .then(updated => {
+      if (!updated) return;
+      io.to(`contest:${contest.id}`).emit('judged', {
+        id: updated.id, user_id: updated.user_id, problem_id: updated.problem_id, verdict: updated.verdict
+      });
+      io.to('admin').emit('submission-updated', { ...updated, username: req.user.username || '' });
+      io.to(`contest:${contest.id}`).emit('scoreboard', computeScoreboard(contest.id));
+    })
+    .catch(err => console.error('[judge] 判题失败：', err && err.message));
+
+  res.json({ id: sub.id, status: 'pending' });
+});
+
+// 题面图片（赛前不可见；选手/管理员均可）
+router.get('/files/statements/:file', requireAnyUser, (req, res) => {
+  const p = db.prepare('SELECT * FROM problems WHERE statement_image = ?').get(req.params.file);
+  if (!p) return res.status(404).send('not found');
+  if (req.auth.role === 'user') {
+    const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+    if (!contest || contest.id !== p.contest_id) return res.status(403).send('forbidden');
+    if (contestStatus(contest) === 'upcoming') return res.status(403).send('比赛尚未开始');
+  }
+  res.sendFile(path.join(config.statementDir, req.params.file));
+});
+
+// 提交图片（仅本人或管理员可见）
+router.get('/files/submissions/:file', requireAnyUser, (req, res) => {
+  const sub = db.prepare('SELECT * FROM submissions WHERE answer_image = ?').get(req.params.file);
+  if (!sub) return res.status(404).send('not found');
+  if (req.auth.role === 'user' && sub.user_id !== req.user.id) return res.status(403).send('forbidden');
+  res.sendFile(path.join(config.submissionDir, req.params.file));
+});
+
+module.exports = router;

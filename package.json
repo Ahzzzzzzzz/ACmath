@@ -1,0 +1,24 @@
+{
+  "name": "acmath",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ICPC 制考研数学训练平台：AI 判题、图片提交、实时排行榜（本机/局域网运行）",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node tests/smoke.js http://localhost:3000"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^2.0.1",
+    "pdfkit": "^0.16.0",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
+  }
+}

@@ -1,0 +1,41 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const ROOT = path.join(__dirname, '..');
+try { process.loadEnvFile(path.join(ROOT, '.env')); } catch { /* 无 .env 时使用默认值 */ }
+
+const DATA_DIR = path.join(ROOT, 'data');
+const UPLOAD_DIR = path.join(ROOT, 'uploads');
+const STATEMENT_DIR = path.join(UPLOAD_DIR, 'statements');
+const SUBMISSION_DIR = path.join(UPLOAD_DIR, 'submissions');
+for (const dir of [DATA_DIR, STATEMENT_DIR, SUBMISSION_DIR]) fs.mkdirSync(dir, { recursive: true });
+
+// 会话签名密钥：持久化保存，服务重启后登录状态不失效
+const SECRET_FILE = path.join(DATA_DIR, 'secret.key');
+let secret = '';
+try { secret = fs.readFileSync(SECRET_FILE, 'utf8').trim(); } catch { /* 首次运行 */ }
+if (!secret) {
+  secret = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(SECRET_FILE, secret);
+}
+
+module.exports = {
+  root: ROOT,
+  port: parseInt(process.env.PORT || '3000', 10),
+  secret,
+  adminPassword: process.env.ADMIN_PASSWORD || 'LOVEACmath',
+  dataDir: DATA_DIR,
+  uploadDir: UPLOAD_DIR,
+  statementDir: STATEMENT_DIR,
+  submissionDir: SUBMISSION_DIR,
+  dbFile: path.join(DATA_DIR, 'acmath.db'),
+  ai: {
+    textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
+    visionProvider: (process.env.AI_VISION_PROVIDER || 'auto').toLowerCase(),
+    deepseek: { key: process.env.DEEPSEEK_API_KEY || '', base: 'https://api.deepseek.com/v1', model: process.env.DEEPSEEK_MODEL || 'deepseek-chat' },
+    glm: { key: process.env.GLM_API_KEY || '', base: 'https://open.bigmodel.cn/api/paas/v4', model: process.env.GLM_MODEL || 'glm-4v-flash' },
+    doubao: { key: process.env.DOUBAO_API_KEY || '', base: 'https://ark.cn-beijing.volces.com/api/v3', model: process.env.DOUBAO_MODEL || 'doubao-1-5-vision-pro-32k-250115' }
+  }
+};

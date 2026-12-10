@@ -1,0 +1,59 @@
+'use strict';
+const { DatabaseSync } = require('node:sqlite');
+const config = require('./config');
+
+const db = new DatabaseSync(config.dbFile);
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS contests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  start_time INTEGER NOT NULL,
+  end_time INTEGER NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000)
+);
+
+CREATE TABLE IF NOT EXISTS problems (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
+  letter TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL CHECK (type IN ('choice', 'blank', 'proof')),
+  statement_image TEXT,
+  answer_text TEXT,
+  rubric TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
+  password TEXT NOT NULL,
+  username TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
+  UNIQUE (contest_id, password)
+);
+
+CREATE TABLE IF NOT EXISTS submissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
+  problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  answer_text TEXT,
+  answer_image TEXT,
+  verdict TEXT NOT NULL DEFAULT 'pending',
+  judge_reason TEXT,
+  judge_meta TEXT,
+  submit_time INTEGER NOT NULL,
+  judged_time INTEGER,
+  judged_by TEXT NOT NULL DEFAULT 'ai'
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(lower(username));
+CREATE INDEX IF NOT EXISTS idx_sub_contest ON submissions(contest_id);
+CREATE INDEX IF NOT EXISTS idx_sub_user ON submissions(user_id);
+`);
+
+module.exports = db;

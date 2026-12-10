@@ -1,0 +1,229 @@
+'use strict';
+/**
+ * 端到端冒烟测试（需服务器已启动；建议使用 mock 判题模式 .env）
+ * 用法：node tests/smoke.js [http://localhost:3000]
+ * 覆盖：管理员登录/建赛/传题/生成密码、选手登录/设用户名/文本与图片提交、
+ *       AI 判题与罚时计分、实时排行榜推送、手动判定/重判、文件访问、PDF 导出、异常流程。
+ */
+const fs = require('fs');
+const path = require('path');
+const { io } = require('socket.io-client');
+
+const BASE = (process.argv[2] || 'http://localhost:3000').replace(/\/$/, '');
+const SUF = Date.now().toString(36).slice(-4); // 用户名后缀，保证可重复运行
+const U1 = 'SmokeA' + SUF, U2 = 'SmokeB' + SUF, U3 = 'SmokeC' + SUF;
+let passed = 0, failed = 0;
+const fails = [];
+
+function ok(cond, name) {
+  if (cond) { passed++; console.log('  ✔', name); }
+  else { failed++; fails.push(name); console.log('  ✘', name); }
+}
+
+async function api(method, url, body, token, isForm) {
+  const headers = {};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  let payload;
+  if (isForm) payload = body;
+  else if (body != null) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+  const res = await fetch(BASE + url, { method, headers, body: payload });
+  let data = null;
+  try { data = await res.json(); } catch { /* 非 JSON */ }
+  return { status: res.status, data, raw: res };
+}
+
+const FIXTURE_ANSWER = path.join(__dirname, 'fixtures', 'answer.jpg');
+const FIXTURE_STMT = path.join(__dirname, 'fixtures', 'statement.jpg');
+
+function fileForm(problemId, filePath, field = 'image') {
+  const form = new FormData();
+  form.append('problem_id', String(problemId));
+  form.append(field, new Blob([fs.readFileSync(filePath)]), 'answer.jpg');
+  return form;
+}
+
+(async () => {
+  console.log('== ACmath 冒烟测试 ==');
+
+  // 1. 管理员登录
+  console.log('[1] 管理员与比赛');
+  let r = await api('POST', '/api/admin/login', { password: 'LOVEACmath' });
+  ok(r.status === 200 && r.data.token, '管理员登录成功');
+  const admin = r.data.token;
+  r = await api('POST', '/api/admin/login', { password: 'wrong' });
+  ok(r.status === 403, '错误管理员密码被拒绝');
+
+  // 2. 创建比赛（进行中）
+  const now = Date.now();
+  r = await api('POST', '/api/admin/contests', { name: '冒烟测试赛', start_time: now - 5 * 60000, end_time: now + 60 * 60000 }, admin);
+  ok(r.status === 200 && r.data.id, '创建比赛');
+  const cid = r.data.id;
+
+  // 3. 添加题目：A 选择题（标准答案 B）、B 大题（带题面图片）
+  r = await api('POST', '/api/admin/problems', { contest_id: cid, type: 'choice', title: '单选题', answer_text: 'B' }, admin);
+  ok(r.status === 200 && r.data.letter === 'A', '添加选择题 A');
+  const stmtForm = new FormData();
+  stmtForm.append('contest_id', String(cid));
+  stmtForm.append('type', 'proof');
+  stmtForm.append('title', '证明题');
+  stmtForm.append('rubric', '评分要点：步骤完整，结果正确');
+  stmtForm.append('statement_image', new Blob([fs.readFileSync(FIXTURE_STMT)]), 'statement.jpg');
+  r = await api('POST', '/api/admin/problems', stmtForm, admin, true);
+  ok(r.status === 200 && r.data.letter === 'B', '添加大题 B（含题面图片）');
+  const proofId = r.data.id;
+
+  // 4. 生成 3 个选手密码
+  r = await api('POST', '/api/admin/users/generate', { contest_id: cid, count: 3, length: 8 }, admin);
+  ok(r.status === 200 && r.data.created.length === 3, '随机生成 3 个密码');
+  const [pwd1, pwd2, pwd3] = r.data.created;
+  ok(/^[A-Za-z0-9]{8}$/.test(pwd1) && pwd1 !== pwd2, '密码为 8 位字母数字且互不相同');
+
+  // 5. 选手登录 + 设置用户名
+  console.log('[2] 选手登录与用户名');
+  r = await api('POST', '/api/login', { contest_id: cid, password: pwd1 });
+  ok(r.status === 200 && r.data.needs_username === true, '选手 1 登录成功（需设用户名）');
+  const t1 = r.data.token;
+  r = await api('POST', '/api/username', { username: U1 }, t1);
+  ok(r.status === 200, `选手 1 设置用户名 ${U1}`);
+  r = await api('POST', '/api/login', { contest_id: cid, password: pwd2 });
+  const t2 = r.data.token;
+  await api('POST', '/api/username', { username: U2 }, t2);
+  r = await api('POST', '/api/login', { contest_id: cid, password: pwd3 });
+  const t3 = r.data.token;
+  r = await api('POST', '/api/username', { username: U1 }, t3);
+  ok(r.status === 409, '重名用户名被拒绝');
+  r = await api('POST', '/api/username', { username: '超长'.repeat(11) }, t3);
+  ok(r.status === 400, '超过 20 字符用户名被拒绝');
+  await api('POST', '/api/username', { username: U3 }, t3);
+  r = await api('POST', '/api/login', { contest_id: cid, password: 'badpwd' });
+  ok(r.status === 403, '错误选手密码被拒绝');
+
+  // 6. 实时排行榜推送
+  console.log('[3] 提交、判题与实时推送');
+  const s1 = io(BASE, { auth: { token: t1 }, transports: ['websocket'] });
+  const s2 = io(BASE, { auth: { token: t2 }, transports: ['websocket'] });
+  const boardEvents = [];
+  const judgedEvents = [];
+  s1.on('scoreboard', sb => boardEvents.push(sb));
+  s1.on('judged', j => judgedEvents.push(j));
+  s2.on('scoreboard', () => {});
+  await new Promise(res => { s1.on('connect', res); setTimeout(res, 3000); });
+
+  // 选手 1：A 题先错后对（1 次错误罚时）；B 题直接对
+  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t1)).data.problems[0].id, answer_text: 'A' }, t1);
+  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t1)).data.problems[0].id, answer_text: 'B' }, t1);
+  await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t1, true);
+  // 选手 2：A 题直接对；B 题也对
+  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t2)).data.problems[0].id, answer_text: 'B' }, t2);
+  await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t2, true);
+
+  // 等待判题与推送
+  await new Promise(res => setTimeout(res, 2500));
+  ok(judgedEvents.length >= 3, `收到判题完成推送（${judgedEvents.length} 条）`);
+  ok(boardEvents.length >= 1, `收到排行榜推送（${boardEvents.length} 条）`);
+
+  // 7. 计分校验
+  console.log('[4] ICPC 计分与排序');
+  r = await api('GET', '/api/scoreboard', null, t1);
+  ok(r.status === 200, '获取排行榜');
+  const sb = r.data;
+  const rowA = sb.rows.find(x => x.username === U1);
+  const rowB = sb.rows.find(x => x.username === U2);
+  ok(rowA && rowB, '两名选手均在榜单');
+  ok(rowA.solved === 2 && rowB.solved === 2, '两人均解出 2 题');
+  // A 错一次多 20 分钟罚时；B 两次提交用时更久 → SmokeA 罚时更大
+  ok(rowA.rank === 2 && rowB.rank === 1, `排序正确：${U2} 第一（题数相同比罚时）`);
+  ok(rowA.per[proofId] && rowA.per[proofId].solved, '大题判 AC');
+  ok(sb.firstBlood[proofId] === rowA.userId, `大题一血属于 ${U1}`);
+  const choiceId = sb.problems.find(p => p.letter === 'A').id;
+  ok(rowA.per[choiceId].wrongs === 1 && rowB.per[choiceId].wrongs === 0, '错误次数统计正确');
+  ok(rowA.penalty - rowB.penalty >= 19.5, `罚时差 ≈ 20 分钟（实际 ${(rowA.penalty - rowB.penalty).toFixed(2)}）`);
+
+  // 8. 提交记录：选手看不到判题理由
+  console.log('[5] 提交记录与理由隐藏');
+  r = await api('GET', '/api/submissions/mine', null, t1);
+  ok(r.status === 200 && r.data.length === 3, '我的提交记录 3 条');
+  ok(r.data.every(s => !('judge_reason' in s)), '选手端不返回判题理由');
+  ok(r.data.every(s => ['AC', 'WA'].includes(s.verdict)), '记录含 AC/WA 与时间');
+
+  // 9. 管理员看判题理由 + 手动判定
+  console.log('[6] 管理员判题中心');
+  r = await api('GET', '/api/admin/submissions?contest_id=' + cid, null, admin);
+  ok(r.status === 200 && r.data.length === 5, '管理员可见全部 5 条提交');
+  const waSub = r.data.find(s => s.verdict === 'WA');
+  ok(waSub && waSub.judge_reason && waSub.judge_reason.includes('mock'), 'WA 提交带有判题理由（后台记录）');
+  r = await api('POST', `/api/admin/submissions/${waSub.id}/judge`, { verdict: 'AC' }, admin);
+  ok(r.status === 200, '管理员手动改判 AC');
+  await new Promise(res => setTimeout(res, 800));
+  r = await api('GET', '/api/scoreboard', null, t1);
+  const rowA2 = r.data.rows.find(x => x.username === U1);
+  ok(rowA2.per[choiceId].wrongs === 0 && rowA2.penalty < rowA.penalty, '改判后罚时重算（错数清零）');
+
+  // 10. 重判
+  r = await api('GET', '/api/admin/submissions?contest_id=' + cid, null, admin);
+  const someSub = r.data[0];
+  r = await api('POST', `/api/admin/submissions/${someSub.id}/rejudge`, {}, admin);
+  ok(r.status === 200, '重新 AI 判题已受理');
+  await new Promise(res => setTimeout(res, 1200));
+
+  // 11. 文件访问控制
+  console.log('[7] 文件访问与 PDF 导出');
+  r = await api('GET', '/api/admin/problems?contest_id=' + cid, null, admin);
+  const stmtFile = r.data.find(p => p.type === 'proof').statement_image;
+  ok(!!stmtFile, '题面图片存在');
+  const imgRes = await fetch(`${BASE}/api/files/statements/${stmtFile}?token=${t2}`);
+  ok(imgRes.status === 200, '选手可查看题面图片');
+  const imgRes2 = await fetch(`${BASE}/api/files/statements/${stmtFile}`);
+  ok(imgRes2.status === 401, '无 token 访问题面被拒绝');
+  // 选手 2 不能看选手 1 的提交图片
+  r = await api('GET', '/api/admin/submissions?contest_id=' + cid, null, admin);
+  const imgSub = r.data.find(s => s.answer_image && s.user_id === rowA.userId);
+  ok(!!imgSub, '定位到选手 1 的图片提交');
+  const cross = await fetch(`${BASE}/api/files/submissions/${imgSub.answer_image}?token=${t2}`);
+  ok(cross.status === 403, '不能查看他人提交图片');
+  const own = await fetch(`${BASE}/api/files/submissions/${imgSub.answer_image}?token=${t1}`);
+  ok(own.status === 200, '本人可查看自己的提交图片');
+
+  // 12. PDF 导出
+  const uid = rowA.userId;
+  const pdf = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${admin}`);
+  const buf = Buffer.from(await pdf.arrayBuffer());
+  ok(pdf.status === 200 && buf.length > 500, `PDF 导出成功（${buf.length} 字节）`);
+  ok(buf.subarray(0, 4).toString() === '%PDF', 'PDF 文件头正确');
+  fs.writeFileSync(path.join(__dirname, '..', 'data', 'smoke-report.pdf'), buf);
+
+  // 13. 异常流程：未开始/已结束不能提交
+  console.log('[8] 边界情况');
+  r = await api('POST', '/api/admin/contests', { name: '未来赛', start_time: now + 3600000, end_time: now + 7200000 }, admin);
+  const futureCid = r.data.id;
+  await api('POST', '/api/admin/users/generate', { contest_id: futureCid, count: 1, length: 8 }, admin);
+  r = await api('GET', `/api/admin/users?contest_id=${futureCid}`, null, admin);
+  const futurePwd = r.data[0].password;
+  r = await api('POST', '/api/login', { contest_id: futureCid, password: futurePwd });
+  const tF = r.data.token;
+  r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, tF);
+  ok(r.status === 403 && /尚未开始/.test(r.data.error), '比赛未开始不能提交');
+  r = await api('GET', '/api/contest', null, tF);
+  ok(r.data.problems.length === 0, '比赛未开始看不到题目');
+  r = await api('POST', '/api/admin/contests', { name: '已结束赛', start_time: now - 7200000, end_time: now - 3600000 }, admin);
+  const pastCid = r.data.id;
+  await api('POST', '/api/admin/users/generate', { contest_id: pastCid, count: 1, length: 8 }, admin);
+  r = await api('GET', `/api/admin/users?contest_id=${pastCid}`, null, admin);
+  r = await api('POST', '/api/login', { contest_id: pastCid, password: r.data[0].password });
+  r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, r.data.token);
+  ok(r.status === 403 && /已结束/.test(r.data.error), '比赛已结束不能提交');
+
+  // 清理：删除测试赛（验证级联删除）
+  r = await api('DELETE', `/api/admin/contests/${futureCid}`, null, admin);
+  const okDel1 = r.status === 200;
+  r = await api('DELETE', `/api/admin/contests/${pastCid}`, null, admin);
+  ok(okDel1 && r.status === 200, '删除比赛（级联清理）');
+
+  s1.close(); s2.close();
+  console.log(`\n== 结果：通过 ${passed}，失败 ${failed} ==`);
+  if (failed) { console.log('失败项：\n' + fails.map(f => ' - ' + f).join('\n')); process.exit(1); }
+  process.exit(0);
+})().catch(err => {
+  console.error('测试异常：', err);
+  process.exit(1);
+});

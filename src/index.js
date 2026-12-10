@@ -1,0 +1,63 @@
+'use strict';
+const path = require('path');
+const os = require('os');
+const http = require('http');
+const express = require('express');
+const multer = require('multer');
+const { Server } = require('socket.io');
+const config = require('./config');
+require('./db');
+const { verify } = require('./auth');
+const authRoutes = require('./routes/auth');
+const contestantRoutes = require('./routes/contestant');
+const adminRoutes = require('./routes/admin');
+
+const app = express();
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(config.root, 'public')));
+
+app.use('/api', authRoutes);
+app.use('/api', contestantRoutes);
+app.use('/api/admin', adminRoutes);
+
+// 统一错误处理（含上传超限）
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? '图片超过 20MB 限制' : `上传失败：${err.code}`;
+    return res.status(400).json({ error: msg });
+  }
+  console.error('[server]', err);
+  res.status(500).json({ error: `服务器错误：${(err && err.message) || err}` });
+});
+
+const server = http.createServer(app);
+const io = new Server(server);
+app.set('io', io);
+
+// Socket.IO 鉴权：选手进入自己比赛的房间，管理员进入 admin 房间
+io.use((socket, next) => {
+  const token = socket.handshake.auth && socket.handshake.auth.token;
+  const payload = verify(token);
+  if (!payload) return next(new Error('unauthorized'));
+  socket.data.auth = payload;
+  next();
+});
+
+io.on('connection', socket => {
+  const auth = socket.data.auth;
+  if (auth.role === 'admin') socket.join('admin');
+  else if (auth.role === 'user' && auth.contest_id) socket.join(`contest:${auth.contest_id}`);
+});
+
+server.listen(config.port, () => {
+  console.log(`ACmath server started: http://localhost:${config.port}`);
+  const seen = new Set();
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family === 'IPv4' && !ni.internal && !seen.has(ni.address)) {
+        seen.add(ni.address);
+        console.log(`LAN access: http://${ni.address}:${config.port}`);
+      }
+    }
+  }
+});

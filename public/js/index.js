@@ -1,7 +1,8 @@
 'use strict';
 
 (async function init() {
-  if (API.token()) location.href = 'contest.html';
+  // 只有选手令牌才跳转到比赛页；管理员令牌停留在本页（公开比赛列表）
+  if (tokenRole() === 'user') { location.href = 'contest.html'; return; }
   const listEl = document.getElementById('contest-list');
   try {
     const contests = await API.get('/api/contests');

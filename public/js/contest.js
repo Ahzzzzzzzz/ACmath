@@ -12,7 +12,9 @@ const state = {
 
 /* ================= 初始化 ================= */
 (async function init() {
-  if (!API.token()) { location.href = 'index.html'; return; }
+  const role = tokenRole();
+  if (!role) { location.href = 'index.html'; return; }
+  if (role === 'admin') { location.href = 'admin.html'; return; }
   document.getElementById('logout').addEventListener('click', e => {
     e.preventDefault();
     API.clearToken();
@@ -22,6 +24,7 @@ const state = {
   try {
     await loadContest();
   } catch (err) {
+    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
     document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
     toast(err.message, false);
     return;
@@ -103,7 +106,12 @@ function tick() {
 
 /* ================= 题目列表 ================= */
 async function refreshMine() {
-  state.mine = await API.get('/api/submissions/mine');
+  try {
+    state.mine = await API.get('/api/submissions/mine');
+  } catch (err) {
+    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; }
+    throw err;
+  }
 }
 
 function myProblemStatus(pid) {
@@ -222,6 +230,7 @@ function openProblem(pid) {
       renderProblems();
       renderRecords();
     } catch (err) {
+      if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
       toast(err.message, false);
       btn.disabled = false;
     }
@@ -252,6 +261,7 @@ async function loadScoreboard() {
     state.scoreboard = await API.get('/api/scoreboard');
     renderBoard();
   } catch (err) {
+    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
     document.getElementById('board').innerHTML = `<div class="empty-tip">排行榜加载失败：${esc(err.message)}</div>`;
   }
 }
@@ -313,15 +323,19 @@ function connectSocket() {
     renderBoard();
   });
   socket.on('judged', async () => {
-    await refreshMine();
-    renderProblems();
-    renderRecords();
-    if (!state.scoreboard) await loadScoreboard();
+    try {
+      await refreshMine();
+      renderProblems();
+      renderRecords();
+      if (!state.scoreboard) await loadScoreboard();
+    } catch { /* 会话已失效时 refreshMine 会跳转 */ }
   });
   socket.on('submitted', async () => {
-    await refreshMine();
-    renderProblems();
-    renderRecords();
+    try {
+      await refreshMine();
+      renderProblems();
+      renderRecords();
+    } catch { /* 会话已失效时 refreshMine 会跳转 */ }
   });
   socket.on('disconnect', () => { /* 网络断开 */ });
 }

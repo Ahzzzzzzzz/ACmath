@@ -6,29 +6,49 @@ const A = {
   users: [],
   socket: null,
   tab: 'contests',
-  genList: [],
-  editContestId: null,
-  editProblemId: null
+  genList: []
 };
+
+/* ================= 登录态 ================= */
+function showLogin() {
+  if (A.socket) { try { A.socket.close(); } catch { /* 忽略 */ } A.socket = null; }
+  document.getElementById('dashboard').classList.add('hidden');
+  document.getElementById('login-panel').classList.remove('hidden');
+  setTimeout(() => document.getElementById('admin-pwd').focus(), 50);
+}
+
+// 统一错误处理：401 表示管理登录过期，自动回到登录页
+function handleErr(err, fallback) {
+  if (err && err.status === 401) {
+    API.clearAdminToken();
+    toast('管理员登录已过期，请重新登录', false);
+    showLogin();
+  } else {
+    toast((err && err.message) || fallback || '操作失败', false);
+  }
+}
 
 /* ================= 入口 ================= */
 (async function init() {
   document.getElementById('logout').addEventListener('click', e => {
     e.preventDefault();
+    API.clearAdminToken();
     API.clearToken();
-    location.reload();
+    showLogin();
   });
   document.getElementById('admin-login-btn').addEventListener('click', doLogin);
   document.getElementById('admin-pwd').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 
-  if (API.token()) {
+  if (API.adminToken()) {
     try {
-      await loadContests(true); // 若 token 无效会抛错
+      await loadContests(true); // token 无效会抛 401
       enterDashboard();
       return;
-    } catch { API.clearToken(); }
+    } catch (err) {
+      API.clearAdminToken();
+    }
   }
-  document.getElementById('login-panel').classList.remove('hidden');
+  showLogin();
 })();
 
 async function doLogin() {
@@ -37,12 +57,12 @@ async function doLogin() {
   btn.disabled = true;
   try {
     const data = await API.post('/api/admin/login', { password: pwd });
-    API.setToken(data.token);
+    API.setAdminToken(data.token);
     document.getElementById('login-panel').classList.add('hidden');
     await loadContests(true);
     enterDashboard();
   } catch (err) {
-    toast(err.message, false);
+    toast((err && err.message) || '登录失败', false);
     btn.disabled = false;
   }
 }
@@ -61,7 +81,7 @@ function currentContestId() {
 }
 
 async function loadContests(silent) {
-  A.contests = await API.get('/api/admin/contests');
+  A.contests = await API.aget('/api/admin/contests');
   const sel = document.getElementById('contest-select');
   const prev = sel.value;
   sel.innerHTML = A.contests.map(c =>
@@ -102,12 +122,6 @@ function renderTab() {
   if (A.tab === 'export') renderExport();
 }
 
-function bindContestSelect(fn) {
-  const sel = document.getElementById('contest-select');
-  sel.onchange = fn;
-  fn();
-}
-
 /* ================= 比赛管理 ================= */
 async function renderContests() {
   const body = document.getElementById('contests-body');
@@ -131,10 +145,10 @@ async function renderContests() {
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除比赛将同时删除其题目、选手与提交记录，确定？')) return;
     try {
-      await API.del('/api/admin/contests/' + b.dataset.del);
+      await API.adel('/api/admin/contests/' + b.dataset.del);
       toast('已删除');
       await loadContests();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   }));
 }
 
@@ -158,11 +172,11 @@ function openEditContest(id) {
         start_time: new Date(mask.querySelector('#e-start').value).getTime(),
         end_time: new Date(mask.querySelector('#e-end').value).getTime()
       };
-      await API.put('/api/admin/contests/' + id, body);
+      await API.aput('/api/admin/contests/' + id, body);
       toast('已保存');
       closeModal();
       await loadContests();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   });
 }
 
@@ -172,14 +186,16 @@ document.getElementById('c-create').addEventListener('click', async () => {
   const e = new Date(document.getElementById('c-end').value).getTime();
   if (!name || !s || !e) { toast('请填写名称与起止时间', false); return; }
   try {
-    await API.post('/api/admin/contests', { name, start_time: s, end_time: e });
+    await API.apost('/api/admin/contests', { name, start_time: s, end_time: e });
     toast('比赛已创建');
     document.getElementById('c-name').value = '';
     await loadContests();
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 });
 
-document.getElementById('refresh-contests').addEventListener('click', () => loadContests());
+document.getElementById('refresh-contests').addEventListener('click', async () => {
+  try { await loadContests(); } catch (err) { handleErr(err); }
+});
 
 /* ================= 题目管理 ================= */
 const pTypeRowToggle = () => {
@@ -194,8 +210,8 @@ async function renderProblems() {
   const body = document.getElementById('problems-body');
   if (!cid) { body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">请先选择比赛</td></tr>'; return; }
   try {
-    A.problems = await API.get('/api/admin/problems?contest_id=' + cid);
-  } catch (err) { toast(err.message, false); return; }
+    A.problems = await API.aget('/api/admin/problems?contest_id=' + cid);
+  } catch (err) { handleErr(err); return; }
   if (!A.problems.length) {
     body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">暂无题目</td></tr>';
     return;
@@ -206,7 +222,7 @@ async function renderProblems() {
       <td>${esc(p.letter)}</td>
       <td>${esc(p.title) || '（无标题）'}</td>
       <td>${typeName[p.type] || esc(p.type)}</td>
-      <td>${p.statement_image ? `<a href="${tokenUrl(`/api/files/statements/${encodeURIComponent(p.statement_image)}`)}" target="_blank">查看</a>` : '—'}</td>
+      <td>${p.statement_image ? `<a href="${tokenUrlAdmin(`/api/files/statements/${encodeURIComponent(p.statement_image)}`)}" target="_blank">查看</a>` : '—'}</td>
       <td style="max-width:220px;white-space:normal">${esc(p.answer_text || p.rubric || '—')}</td>
       <td>
         <button class="btn ghost sm" data-edit="${p.id}">编辑</button>
@@ -217,11 +233,11 @@ async function renderProblems() {
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除题目将同时删除其所有提交，确定？')) return;
     try {
-      await API.del('/api/admin/problems/' + b.dataset.del);
+      await API.adel('/api/admin/problems/' + b.dataset.del);
       toast('已删除');
       await renderProblems();
       await renderJudge();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   }));
 }
 
@@ -266,11 +282,11 @@ function openEditProblem(id) {
           rubric: mask.querySelector('#ep-rubric').value
         };
       }
-      await API.put('/api/admin/problems/' + id, form, hasFile);
+      await API.aput('/api/admin/problems/' + id, form, hasFile);
       toast('已保存');
       closeModal();
       await renderProblems();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   });
 }
 
@@ -301,7 +317,7 @@ document.getElementById('p-create').addEventListener('click', async () => {
         rubric: document.getElementById('p-rubric').value
       };
     }
-    const created = await API.post('/api/admin/problems', payload, hasFile);
+    const created = await API.apost('/api/admin/problems', payload, hasFile);
     toast(`题目 ${created.letter} 已添加`);
     document.getElementById('p-title').value = '';
     document.getElementById('p-answer').value = '';
@@ -309,7 +325,7 @@ document.getElementById('p-create').addEventListener('click', async () => {
     fileInput.value = '';
     await renderProblems();
     await refreshJudgeProblems();
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 });
 
 /* ================= 选手管理 ================= */
@@ -318,8 +334,8 @@ async function renderUsers() {
   const body = document.getElementById('users-body');
   if (!cid) { body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted)">请先选择比赛</td></tr>'; return; }
   try {
-    A.users = await API.get('/api/admin/users?contest_id=' + cid);
-  } catch (err) { toast(err.message, false); return; }
+    A.users = await API.aget('/api/admin/users?contest_id=' + cid);
+  } catch (err) { handleErr(err); return; }
   if (!A.users.length) {
     body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted)">暂无选手，先生成密码吧</td></tr>';
     return;
@@ -338,18 +354,18 @@ async function renderUsers() {
   body.querySelectorAll('[data-clear]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('清除用户名后该选手需重新登录并设置用户名，确定？')) return;
     try {
-      await API.post('/api/admin/users/' + b.dataset.clear + '/clear-username');
+      await API.apost('/api/admin/users/' + b.dataset.clear + '/clear-username');
       toast('已清除');
       await renderUsers();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   }));
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除选手将同时删除其所有提交，确定？')) return;
     try {
-      await API.del('/api/admin/users/' + b.dataset.del);
+      await API.adel('/api/admin/users/' + b.dataset.del);
       toast('已删除');
       await renderUsers();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { handleErr(err); }
   }));
 }
 
@@ -359,7 +375,7 @@ document.getElementById('g-go').addEventListener('click', async () => {
   const count = parseInt(document.getElementById('g-count').value, 10) || 10;
   const length = parseInt(document.getElementById('g-len').value, 10) || 8;
   try {
-    const data = await API.post('/api/admin/users/generate', { contest_id: cid, count, length });
+    const data = await API.apost('/api/admin/users/generate', { contest_id: cid, count, length });
     A.genList = data.created;
     if (!A.genList.length) { toast('生成失败：数量过多或冲突', false); return; }
     document.getElementById('g-result').classList.remove('hidden');
@@ -367,7 +383,7 @@ document.getElementById('g-go').addEventListener('click', async () => {
     document.getElementById('g-ops').classList.remove('hidden');
     toast(`已生成 ${A.genList.length} 个密码，请及时发放给选手`);
     await renderUsers();
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 });
 
 document.getElementById('g-copy').addEventListener('click', async () => {
@@ -401,11 +417,11 @@ async function refreshJudgeProblems() {
   const prev = sel.value;
   if (!cid) { sel.innerHTML = '<option value="">全部</option>'; return; }
   try {
-    const list = await API.get('/api/admin/problems?contest_id=' + cid);
+    const list = await API.aget('/api/admin/problems?contest_id=' + cid);
     sel.innerHTML = '<option value="">全部</option>' + list.map(p =>
       `<option value="${p.id}">${esc(p.letter)} ${esc(p.title) || ''}</option>`).join('');
     if (prev) sel.value = prev;
-  } catch { /* 忽略 */ }
+  } catch (err) { handleErr(err); }
 }
 
 async function fetchSubmissions(params) {
@@ -413,7 +429,7 @@ async function fetchSubmissions(params) {
   const cid = currentContestId();
   if (cid) q.set('contest_id', String(cid));
   for (const k of Object.keys(params || {})) if (params[k]) q.set(k, params[k]);
-  return API.get('/api/admin/submissions?' + q.toString());
+  return API.aget('/api/admin/submissions?' + q.toString());
 }
 
 function submissionCard(s) {
@@ -429,7 +445,7 @@ function submissionCard(s) {
         ${metaLine ? `<span>${esc(metaLine)}</span>` : ''}
       </div>
       ${s.answer_text ? `<div style="font-size:14px">答案：<b>${esc(s.answer_text)}</b></div>` : ''}
-      ${s.answer_image ? `<img class="img" src="${tokenUrl(`/api/files/submissions/${encodeURIComponent(s.answer_image)}`)}" alt="提交图片">` : ''}
+      ${s.answer_image ? `<img class="img" src="${tokenUrlAdmin(`/api/files/submissions/${encodeURIComponent(s.answer_image)}`)}" alt="提交图片">` : ''}
       ${s.judge_reason ? `<div class="reason">判题理由：${esc(s.judge_reason)}</div>` : ''}
       <div class="ops">
         <button class="btn green sm" data-act="AC">判为 AC</button>
@@ -451,7 +467,7 @@ async function renderJudge() {
     if (!subs.length) { el.innerHTML = '<div class="empty-tip">暂无提交</div>'; return; }
     el.innerHTML = subs.map(submissionCard).join('');
     bindSubCards(el);
-  } catch (err) { el.innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`; }
+  } catch (err) { handleErr(err); }
 }
 
 function bindSubCards(root) {
@@ -460,14 +476,14 @@ function bindSubCards(root) {
     card.querySelector('[data-act="AC"]').addEventListener('click', () => actJudge(id, 'AC'));
     card.querySelector('[data-act="WA"]').addEventListener('click', () => actJudge(id, 'WA'));
     card.querySelector('[data-act="rejudge"]').addEventListener('click', async () => {
-      try { await API.post(`/api/admin/submissions/${id}/rejudge`); toast('已提交重新判题'); } catch (err) { toast(err.message, false); }
+      try { await API.apost(`/api/admin/submissions/${id}/rejudge`); toast('已提交重新判题'); } catch (err) { handleErr(err); }
     });
     card.querySelector('[data-act="del"]').addEventListener('click', async () => {
       if (!confirm('删除该提交？')) return;
-      try { await API.del('/api/admin/submissions/' + id); toast('已删除'); renderJudge(); } catch (err) { toast(err.message, false); }
+      try { await API.adel('/api/admin/submissions/' + id); toast('已删除'); renderJudge(); } catch (err) { handleErr(err); }
     });
-    card.querySelector('.img')?.addEventListener('click', e => {
-      const img = e.target;
+    const img = card.querySelector('.img');
+    if (img) img.addEventListener('click', e => {
       img.style.maxWidth = img.style.maxWidth === '100%' ? '320px' : '100%';
       img.style.maxHeight = img.style.maxHeight === '100%' ? '220px' : '100%';
     });
@@ -476,9 +492,9 @@ function bindSubCards(root) {
 
 async function actJudge(id, verdict) {
   try {
-    await API.post(`/api/admin/submissions/${id}/judge`, { verdict, reason: '管理员手动判定' });
+    await API.apost(`/api/admin/submissions/${id}/judge`, { verdict, reason: '管理员手动判定' });
     toast(`已判为 ${verdict}`);
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 }
 
 document.getElementById('j-refresh').addEventListener('click', renderJudge);
@@ -497,7 +513,7 @@ async function renderExceptions() {
     if (!abnormal.length) { el.innerHTML = '<div class="empty-tip">没有异常提交 🎉</div>'; return; }
     el.innerHTML = abnormal.map(submissionCard).join('');
     bindSubCards(el);
-  } catch (err) { el.innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`; }
+  } catch (err) { handleErr(err); }
 }
 
 document.getElementById('e-refresh').addEventListener('click', renderExceptions);
@@ -505,10 +521,10 @@ document.getElementById('e-rejudge-all').addEventListener('click', async () => {
   const cid = currentContestId();
   if (!cid) { toast('请先选择比赛', false); return; }
   try {
-    const data = await API.post('/api/admin/submissions/rejudge-error', { contest_id: cid });
+    const data = await API.apost('/api/admin/submissions/rejudge-error', { contest_id: cid });
     toast(`已提交 ${data.count} 个异常重判`);
     renderExceptions();
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 });
 
 /* ================= 导出报告 ================= */
@@ -517,22 +533,23 @@ async function renderExport() {
   const sel = document.getElementById('x-user');
   if (!cid) { sel.innerHTML = '<option value="">请先选择比赛</option>'; return; }
   try {
-    const users = await API.get('/api/admin/users?contest_id=' + cid);
+    const users = await API.aget('/api/admin/users?contest_id=' + cid);
     const list = users.filter(u => u.username);
     sel.innerHTML = '<option value="">选择选手…</option>' + list.map(u =>
       `<option value="${u.id}">${esc(u.username)}（${u.sub_count} 次提交）</option>`).join('');
-  } catch (err) { toast(err.message, false); }
+  } catch (err) { handleErr(err); }
 }
 
 document.getElementById('x-download').addEventListener('click', () => {
   const uid = document.getElementById('x-user').value;
   if (!uid) { toast('请先选择选手', false); return; }
-  window.open(`/api/admin/export/${uid}/report.pdf?token=${encodeURIComponent(API.token() || '')}`, '_blank');
+  window.open(`/api/admin/export/${uid}/report.pdf?token=${encodeURIComponent(API.adminToken() || '')}`, '_blank');
 });
 
 /* ================= 实时更新 ================= */
 function connectSocket() {
-  const socket = io({ auth: { token: API.token() } });
+  if (A.socket) return;
+  const socket = io({ auth: { token: API.adminToken() } });
   A.socket = socket;
   socket.on('submission-new', () => {
     if (A.tab === 'judge' || A.tab === 'exceptions') renderTab();

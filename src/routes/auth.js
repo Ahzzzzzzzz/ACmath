@@ -21,7 +21,7 @@ router.post('/login', (req, res) => {
   if (!id || !pwd) return res.status(400).json({ error: '请选择比赛并输入密码' });
   const user = db.prepare('SELECT * FROM users WHERE contest_id = ? AND password = ?').get(id, pwd);
   if (!user) return res.status(403).json({ error: '密码错误' });
-  const token = sign({ uid: user.id, contest_id: user.contest_id, role: 'user' }, 12 * 3600);
+  const token = sign({ uid: user.id, contest_id: user.contest_id, role: 'user' }, 24 * 3600);
   res.json({ token, needs_username: !user.username, username: user.username });
 });
 
@@ -42,7 +42,7 @@ router.post('/username', requireUser, (req, res) => {
 router.post('/admin/login', (req, res) => {
   const pwd = String((req.body && req.body.password) || '');
   if (!checkAdminPassword(pwd)) return res.status(403).json({ error: '管理员密码错误' });
-  res.json({ token: sign({ role: 'admin' }, 12 * 3600) });
+  res.json({ token: sign({ role: 'admin' }, 7 * 24 * 3600) });
 });
 
 module.exports = router;

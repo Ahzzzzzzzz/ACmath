@@ -1,28 +1,59 @@
 'use strict';
 
-/* ---------- 通用请求封装 ---------- */
+/* ---------- 通用请求封装 ----------
+ * 选手令牌与管理令牌分开存储，互不覆盖：
+ * - API.*    选手端接口（acmath_token）
+ * - API.a*   管理端接口（acmath_admin_token）
+ * 401 时抛出的错误带 status 属性，页面据此自动跳回登录。
+ */
 const API = {
   token() { return localStorage.getItem('acmath_token'); },
   setToken(t) { localStorage.setItem('acmath_token', t); },
   clearToken() { localStorage.removeItem('acmath_token'); },
-  async req(method, url, body, isForm) {
+  adminToken() { return localStorage.getItem('acmath_admin_token'); },
+  setAdminToken(t) { localStorage.setItem('acmath_admin_token', t); },
+  clearAdminToken() { localStorage.removeItem('acmath_admin_token'); },
+
+  async req(method, url, body, isForm, admin) {
     const headers = {};
-    const token = API.token();
+    const token = admin ? API.adminToken() : API.token();
     if (token) headers.Authorization = 'Bearer ' + token;
     let payload;
     if (isForm) payload = body;
-    else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+    else if (body != null) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
     const res = await fetch(url, { method, headers, body: payload });
     let data = null;
     try { data = await res.json(); } catch { /* 非 JSON 响应 */ }
-    if (!res.ok) throw new Error((data && data.error) || `请求失败（${res.status}）`);
+    if (!res.ok) {
+      const err = new Error((data && data.error) || `请求失败（${res.status}）`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   },
   get(u) { return this.req('GET', u); },
   post(u, b, f) { return this.req('POST', u, b, f); },
   put(u, b) { return this.req('PUT', u, b); },
-  del(u) { return this.req('DELETE', u); }
+  del(u) { return this.req('DELETE', u); },
+  aget(u) { return this.req('GET', u, null, false, true); },
+  apost(u, b, f) { return this.req('POST', u, b, f, true); },
+  aput(u, b, f) { return this.req('PUT', u, b, f, true); },
+  adel(u) { return this.req('DELETE', u, null, false, true); }
 };
+
+/* ---------- 解析选手令牌中的角色（不校验签名，仅用于页面跳转） ---------- */
+function tokenRole() {
+  try {
+    const t = API.token();
+    if (!t) return null;
+    const parts = t.split('.');
+    if (parts.length !== 3) return null;
+    let s = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    const payload = JSON.parse(atob(s));
+    return payload.role || null;
+  } catch { return null; }
+}
 
 /* ---------- 工具函数 ---------- */
 function esc(s) {
@@ -32,10 +63,6 @@ function pad2(n) { return String(n).padStart(2, '0'); }
 function fmtDate(ms) {
   const d = new Date(ms);
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-function fmtDateShort(ms) {
-  const d = new Date(ms);
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 function fmtClock(ms) {
   if (ms < 0) ms = 0;
@@ -122,5 +149,9 @@ function closeModal() {
 /* 带 token 的图片地址（<img> 无法带请求头） */
 function tokenUrl(url) {
   const t = API.token();
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t || '');
+}
+function tokenUrlAdmin(url) {
+  const t = API.adminToken();
   return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t || '');
 }

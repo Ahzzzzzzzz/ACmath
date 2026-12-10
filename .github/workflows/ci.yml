@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 语法检查
+        run: |
+          for f in src/*.js src/judge/*.js src/routes/*.js public/js/*.js tests/*.js; do
+            node --check "$f"
+          done
+
+      - name: 启动服务并运行端到端冒烟测试（mock 判题模式）
+        run: |
+          node src/index.js &
+          sleep 3
+          node tests/smoke.js http://localhost:3000

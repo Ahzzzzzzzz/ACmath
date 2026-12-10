@@ -213,8 +213,8 @@ th { color: var(--muted); font-weight: 600; font-size: 13px; background: #f8fafc
 .board .cell { min-width: 52px; font-size: 12.5px; }
 .board .cell.ac { background: #0d4d2b; color: #7cf5a0; font-weight: 700; }
 .board .cell.fb { background: #0a3d22; color: #aef7c6; outline: 1px solid #26b45f; }
-.board .cell.wa { background: #571f1f; color: #ff8f8f; }
-.board .cell.pend { color: #f2b203; }
+.board .cell.wa { background: #571f1f; color: #ff8f8f; font-weight: 700; }
+.board .cell.pend { color: #6b7a92; }
 .board .cell.none { color: #4a5468; }
 .board .gold { color: var(--gold); }
 

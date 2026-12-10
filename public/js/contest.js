@@ -273,10 +273,13 @@ function renderBoard() {
     el.innerHTML = '<div class="empty-tip">暂无选手数据（选手设置用户名后出现在榜单）。</div>';
     return;
   }
+  // CCPCOJ 风格：排名 | 用户名 | 解题数 | 罚时 | A B C D ...
   const head = `
     <tr>
-      <th class="name">排名</th><th class="name">用户名</th>
-      <th>解题数</th><th>罚时</th>
+      <th class="rank-h">排名</th>
+      <th class="name">用户名</th>
+      <th>解题数</th>
+      <th>罚时</th>
       ${sb.problems.map(p => `<th>${esc(p.letter)}</th>`).join('')}
     </tr>`;
   const rows = sb.rows.map(r => {
@@ -284,11 +287,13 @@ function renderBoard() {
       const d = r.per[p.id];
       let html, cls;
       if (d.solved) {
+        // AC：绿色，显示首次通过用时；一血用亮绿描边（不用蓝色）
         cls = sb.firstBlood[p.id] === r.userId ? 'cell ac fb' : 'cell ac';
         html = esc(d.time);
       } else if (d.wrongs > 0) {
+        // 错误尝试：红色，显示 -次数
         cls = 'cell wa';
-        html = `+${d.wrongs}`;
+        html = `-${d.wrongs}`;
       } else if (d.pending > 0) {
         cls = 'cell pend';
         html = '…';
@@ -300,10 +305,9 @@ function renderBoard() {
     }).join('');
     const isMe = r.userId === state.me.id;
     const rankCls = r.rank === 1 ? 'rank top1' : 'rank';
-    const medal = r.rank === 1 ? ' 🥇' : r.rank === 2 ? ' 🥈' : r.rank === 3 ? ' 🥉' : '';
     return `
       <tr class="${isMe ? 'my-row' : ''}">
-        <td class="${rankCls}">${r.rank}${medal}</td>
+        <td class="${rankCls}">${r.rank}</td>
         <td class="name">${esc(r.username)}${isMe ? '（我）' : ''}</td>
         <td class="solved">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>

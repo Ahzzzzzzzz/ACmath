@@ -1,6 +1,6 @@
 {
   "name": "acmath",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "ICPC 制考研数学训练平台：AI 判题、图片提交、实时排行榜（本机/局域网运行）",
   "main": "src/index.js",

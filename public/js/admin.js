@@ -30,6 +30,8 @@ function handleErr(err, fallback) {
 
 /* ================= 入口 ================= */
 (async function init() {
+  const fn = document.querySelector('.footer-note');
+  if (fn) fn.textContent = `ACmath v${AC_VERSION} · 管理后台`;
   document.getElementById('logout').addEventListener('click', e => {
     e.preventDefault();
     API.clearAdminToken();

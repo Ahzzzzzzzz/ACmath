@@ -15,6 +15,8 @@ const state = {
   const role = tokenRole();
   if (!role) { location.href = 'index.html'; return; }
   if (role === 'admin') { location.href = 'admin.html'; return; }
+  const fn = document.querySelector('.footer-note');
+  if (fn) fn.textContent = `ACmath v${AC_VERSION} · ICPC 制考研数学训练`;
   document.getElementById('logout').addEventListener('click', e => {
     e.preventDefault();
     API.clearToken();

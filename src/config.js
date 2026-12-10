@@ -21,11 +21,24 @@ if (!secret) {
   fs.writeFileSync(SECRET_FILE, secret);
 }
 
+// 管理员密码：.env 的 ADMIN_PASSWORD 优先；
+// 未配置时首次启动自动生成随机密码，保存到 data/admin-password.txt（本地文件，不进 Git、不公开）
+const ADMIN_PASSWORD_FILE = path.join(DATA_DIR, 'admin-password.txt');
+let adminPassword = (process.env.ADMIN_PASSWORD || '').trim();
+if (!adminPassword) {
+  try { adminPassword = fs.readFileSync(ADMIN_PASSWORD_FILE, 'utf8').trim(); } catch { /* 首次运行 */ }
+  if (!adminPassword) {
+    adminPassword = crypto.randomBytes(12).toString('base64url');
+    fs.writeFileSync(ADMIN_PASSWORD_FILE, adminPassword + '\n');
+    console.log('[ACmath] 未配置管理员密码：已生成随机密码并保存到 data/admin-password.txt');
+  }
+}
+
 module.exports = {
   root: ROOT,
   port: parseInt(process.env.PORT || '3000', 10),
   secret,
-  adminPassword: process.env.ADMIN_PASSWORD || 'LOVEACmath',
+  adminPassword,
   dataDir: DATA_DIR,
   uploadDir: UPLOAD_DIR,
   statementDir: STATEMENT_DIR,

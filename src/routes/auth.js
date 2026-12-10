@@ -6,6 +6,25 @@ const { contestStatus } = require('../scoreboard');
 
 const router = express.Router();
 
+// ---- 登录限速（防公网暴力破解）：同一 IP 5 分钟内最多 30 次失败尝试 ----
+const WINDOW_MS = 5 * 60 * 1000;
+const MAX_FAILS = 30;
+const loginAttempts = new Map(); // ip -> { count, resetAt }
+function loginRateLimit(req, res, next) {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  let rec = loginAttempts.get(ip);
+  if (!rec || rec.resetAt < now) {
+    rec = { count: 0, resetAt: now + WINDOW_MS };
+    loginAttempts.set(ip, rec);
+  }
+  if (rec.count >= MAX_FAILS) return res.status(429).json({ error: '尝试次数过多，请 5 分钟后再试' });
+  req._rateRec = rec;
+  next();
+}
+function loginFailed(req) { if (req._rateRec) req._rateRec.count++; }
+function loginSucceeded(req) { if (req._rateRec) req._rateRec.count = 0; }
+
 // 公开：比赛列表（登录页用）
 router.get('/contests', (req, res) => {
   const now = Date.now();
@@ -15,12 +34,16 @@ router.get('/contests', (req, res) => {
 });
 
 // 选手登录：比赛 + 密码
-router.post('/login', (req, res) => {
+router.post('/login', loginRateLimit, (req, res) => {
   const id = parseInt(req.body && req.body.contest_id, 10);
   const pwd = String((req.body && req.body.password) || '').trim();
   if (!id || !pwd) return res.status(400).json({ error: '请选择比赛并输入密码' });
   const user = db.prepare('SELECT * FROM users WHERE contest_id = ? AND password = ?').get(id, pwd);
-  if (!user) return res.status(403).json({ error: '密码错误' });
+  if (!user) {
+    loginFailed(req);
+    return res.status(403).json({ error: '密码错误' });
+  }
+  loginSucceeded(req);
   const token = sign({ uid: user.id, contest_id: user.contest_id, role: 'user' }, 24 * 3600);
   res.json({ token, needs_username: !user.username, username: user.username });
 });
@@ -38,10 +61,14 @@ router.post('/username', requireUser, (req, res) => {
   res.json({ username: raw });
 });
 
-// 管理员登录（默认密码 LOVEACmath，可用环境变量 ADMIN_PASSWORD 覆盖）
-router.post('/admin/login', (req, res) => {
+// 管理员登录（密码在 .env 的 ADMIN_PASSWORD 配置；未配置时使用首次启动自动生成的随机密码）
+router.post('/admin/login', loginRateLimit, (req, res) => {
   const pwd = String((req.body && req.body.password) || '');
-  if (!checkAdminPassword(pwd)) return res.status(403).json({ error: '管理员密码错误' });
+  if (!checkAdminPassword(pwd)) {
+    loginFailed(req);
+    return res.status(403).json({ error: '管理员密码错误' });
+  }
+  loginSucceeded(req);
   res.json({ token: sign({ role: 'admin' }, 7 * 24 * 3600) });
 });
 

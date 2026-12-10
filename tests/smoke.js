@@ -12,6 +12,14 @@ const { io } = require('socket.io-client');
 const BASE = (process.argv[2] || 'http://localhost:3000').replace(/\/$/, '');
 const SUF = Date.now().toString(36).slice(-4); // 用户名后缀，保证可重复运行
 const U1 = 'SmokeA' + SUF, U2 = 'SmokeB' + SUF, U3 = 'SmokeC' + SUF;
+
+// 管理员密码：.env 的 ADMIN_PASSWORD 优先，其次 data/admin-password.txt（自动生成模式），最后测试兜底值
+try { process.loadEnvFile(path.join(__dirname, '..', '.env')); } catch { /* CI 无 .env */ }
+let ADMIN_PWD = process.env.ADMIN_PASSWORD || '';
+if (!ADMIN_PWD) {
+  try { ADMIN_PWD = fs.readFileSync(path.join(__dirname, '..', 'data', 'admin-password.txt'), 'utf8').trim(); } catch { /* 忽略 */ }
+}
+if (!ADMIN_PWD) ADMIN_PWD = 'LOVEACmath';
 let passed = 0, failed = 0;
 const fails = [];
 
@@ -47,7 +55,7 @@ function fileForm(problemId, filePath, field = 'image') {
 
   // 1. 管理员登录
   console.log('[1] 管理员与比赛');
-  let r = await api('POST', '/api/admin/login', { password: 'LOVEACmath' });
+  let r = await api('POST', '/api/admin/login', { password: ADMIN_PWD });
   ok(r.status === 200 && r.data.token, '管理员登录成功');
   const admin = r.data.token;
   r = await api('POST', '/api/admin/login', { password: 'wrong' });

@@ -13,6 +13,9 @@ const contestantRoutes = require('./routes/contestant');
 const adminRoutes = require('./routes/admin');
 
 const app = express();
+// 内网穿透（cpolar 等）从本机回环地址转发请求时，信任其 X-Forwarded-For，
+// 使登录限速按选手真实 IP 统计（直连局域网访问不受影响）
+app.set('trust proxy', 'loopback');
 app.use(express.json({ limit: '1mb' }));
 // 静态资源禁止浏览器缓存，避免改版后选手/管理员看到旧页面
 app.use(express.static(path.join(config.root, 'public'), {

@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管理后台 · ACmath</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">AC<span>math</span></div>
+    <div class="sub">管理后台</div>
+    <div class="spacer"></div>
+    <a class="btn-link" href="index.html">选手入口</a>
+    <a class="btn-link" href="#" id="logout">退出登录</a>
+  </header>
+
+  <main class="container">
+    <!-- 登录 -->
+    <div id="login-panel" class="card admin-login hidden">
+      <h2>管理员登录</h2>
+      <label>管理员密码</label>
+      <input type="password" id="admin-pwd" placeholder="请输入管理员密码" autocomplete="off">
+      <div class="actions" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn" id="admin-login-btn">登录</button>
+      </div>
+    </div>
+
+    <!-- 后台主体 -->
+    <div id="dashboard" class="hidden">
+      <div class="card">
+        <label>当前比赛</label>
+        <div class="form-row">
+          <div class="grow-2">
+            <select id="contest-select"></select>
+          </div>
+          <div><button class="btn ghost" id="refresh-contests">刷新</button></div>
+        </div>
+      </div>
+
+      <nav class="tabs">
+        <button data-tab="contests" class="active">比赛管理</button>
+        <button data-tab="problems">题目管理</button>
+        <button data-tab="users">选手管理</button>
+        <button data-tab="judge">判题中心</button>
+        <button data-tab="exceptions">异常处理</button>
+        <button data-tab="export">导出报告</button>
+      </nav>
+
+      <!-- 比赛管理 -->
+      <section id="tab-contests">
+        <div class="card">
+          <h2>创建比赛</h2>
+          <div class="form-row">
+            <div class="grow-2"><label>比赛名称</label><input type="text" id="c-name" placeholder="如：2026 考研数学模拟赛（一）"></div>
+            <div><label>开始时间</label><input type="datetime-local" id="c-start"></div>
+            <div><label>结束时间</label><input type="datetime-local" id="c-end"></div>
+            <div><button class="btn" id="c-create">创建</button></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>比赛列表</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>名称</th><th>状态</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
+              <tbody id="contests-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 题目管理 -->
+      <section id="tab-problems" class="hidden">
+        <div class="card">
+          <h2>添加题目</h2>
+          <div class="form-row">
+            <div><label>题型</label>
+              <select id="p-type">
+                <option value="choice">选择题</option>
+                <option value="blank">填空题</option>
+                <option value="proof">大题（提交图片）</option>
+              </select>
+            </div>
+            <div class="grow-2"><label>题目名称（如：极限计算）</label><input type="text" id="p-title"></div>
+            <div><label>题面图片（可选）</label><input type="file" id="p-stmt" accept="image/*"></div>
+          </div>
+          <div class="form-row" id="p-answer-row">
+            <div class="grow-2"><label>标准答案（选择题填选项字母，如 B；填空题填答案）</label><input type="text" id="p-answer"></div>
+          </div>
+          <div class="form-row hidden" id="p-rubric-row">
+            <div class="grow-2"><label>评分要点（可选，供 AI 判题参考）</label><textarea id="p-rubric" rows="2"></textarea></div>
+          </div>
+          <div class="actions" style="margin-top:14px;justify-content:flex-start">
+            <button class="btn" id="p-create">添加题目</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>题目列表</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>题号</th><th>名称</th><th>题型</th><th>题面</th><th>标准答案/要点</th><th>操作</th></tr></thead>
+              <tbody id="problems-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 选手管理 -->
+      <section id="tab-users" class="hidden">
+        <div class="card">
+          <h2>随机生成选手密码</h2>
+          <div class="form-row">
+            <div><label>生成数量</label><input type="number" id="g-count" value="10" min="1" max="100"></div>
+            <div><label>密码长度（6~15）</label><input type="number" id="g-len" value="8" min="6" max="15"></div>
+            <div><button class="btn" id="g-go">生成</button></div>
+          </div>
+          <div class="gen-list hidden" id="g-result"></div>
+          <div class="actions hidden" id="g-ops" style="margin-top:10px;justify-content:flex-start">
+            <button class="btn ghost sm" id="g-copy">复制全部密码</button>
+            <button class="btn ghost sm" id="g-download">下载 txt</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>选手列表</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>密码</th><th>用户名</th><th>提交次数</th><th>操作</th></tr></thead>
+              <tbody id="users-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 判题中心 -->
+      <section id="tab-judge" class="hidden">
+        <div class="card">
+          <h2>提交列表（判题）</h2>
+          <div class="form-row">
+            <div><label>按判定结果筛选</label>
+              <select id="j-verdict">
+                <option value="">全部</option>
+                <option value="pending">判题中</option>
+                <option value="AC">AC</option>
+                <option value="WA">WA</option>
+                <option value="error">判题异常</option>
+              </select>
+            </div>
+            <div><label>按题目筛选</label><select id="j-problem"><option value="">全部</option></select></div>
+            <div><button class="btn ghost" id="j-refresh">刷新</button></div>
+          </div>
+          <div id="judge-list" style="margin-top:14px"></div>
+        </div>
+      </section>
+
+      <!-- 异常处理 -->
+      <section id="tab-exceptions" class="hidden">
+        <div class="card">
+          <h2>异常处理</h2>
+          <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
+            此处显示「判题异常」与「超过 10 分钟仍未出结果」的提交。可单独重判、手动判定或删除；
+            也可以一键重判全部异常。
+          </p>
+          <div class="actions" style="justify-content:flex-start;margin-bottom:14px">
+            <button class="btn" id="e-rejudge-all">一键重判全部异常</button>
+            <button class="btn ghost" id="e-refresh">刷新</button>
+          </div>
+          <div id="exception-list"></div>
+        </div>
+      </section>
+
+      <!-- 导出报告 -->
+      <section id="tab-export" class="hidden">
+        <div class="card">
+          <h2>导出选手提交报告（PDF）</h2>
+          <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
+            报告包含该选手每次提交的时间、题号、判定结果（AC/WA）、判题理由与提交图片。建议赛后导出。
+          </p>
+          <div class="form-row">
+            <div class="grow-2"><label>选择选手</label><select id="x-user"></select></div>
+            <div><button class="btn" id="x-download">导出 PDF</button></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <p class="footer-note">ACmath · 管理后台</p>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="js/common.js"></script>
+  <script src="js/admin.js"></script>
+</body>
+</html>

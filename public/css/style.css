@@ -185,37 +185,46 @@ table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--muted); font-weight: 600; font-size: 13px; background: #f8fafc; }
 
-/* ---------- ICPC 排行榜 ---------- */
-.board-wrap { overflow-x: auto; border-radius: 10px; }
+/* ---------- ICPC 排行榜（白底 + 浅蓝，AC 绿 / WA 红保持不变） ---------- */
+.board-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid #bae6fd; }
 .board {
   width: 100%;
   border-collapse: collapse;
   font-family: Consolas, "Courier New", monospace;
   font-size: 13px;
-  background: #10151f;
-  color: #d7dde7;
+  background: #ffffff;
+  color: #1e293b;
 }
 .board th {
-  background: #1b2230;
-  color: #9fb0c8;
+  background: #e0f2fe;
+  color: #0c4a6e;
   padding: 10px 8px;
   font-weight: 700;
   text-align: center;
   font-size: 13px;
+  border-bottom: 1px solid #bae6fd;
 }
-.board td { padding: 8px; text-align: center; border-bottom: 1px solid #232b3b; }
+.board td { padding: 8px; text-align: center; border-bottom: 1px solid #e0f2fe; }
 .board td.name, .board th.name { text-align: left; padding-left: 14px; }
-.board tr.my-row { background: #17233c; }
-.board .rank { color: #9fb0c8; width: 44px; }
+.board tr.my-row { background: #eff6ff; }
+.board .rank { color: #64748b; width: 44px; }
 .board .rank.top1 { color: var(--gold); font-weight: 800; }
-.board .solved { color: #4ade80; font-weight: 800; }
-.board .penalty { color: #e8ecf3; }
+.board .solved { color: #16a34a; font-weight: 800; }
+.board .penalty { color: #334155; }
 .board .cell { min-width: 52px; font-size: 12.5px; }
-.board .cell.ac { background: #0d4d2b; color: #7cf5a0; font-weight: 700; }
+.board .cell .stack { display: inline-flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.board .cell.ac .plus { font-size: 10.5px; font-weight: 700; }
+.board .cell.ac .base { font-size: 11px; font-weight: 700; }
+.board .cell.ac { background: #008551; color: #ffffff; font-weight: 700; }
 .board .cell.fb { background: #0a3d22; color: #aef7c6; outline: 1px solid #26b45f; }
 .board .cell.wa { background: #571f1f; color: #ff8f8f; font-weight: 700; }
-.board .cell.pend { color: #6b7a92; }
-.board .cell.none { color: #4a5468; }
+.board .cell.pend { color: #94a3b8; }
+.board .cell.none { color: #cbd5e1; }
+/* 相邻同色题目格之间加 1px 竖直分隔线（AC 与 AC / WA 与 WA），只画在交界格的内侧左缘 */
+.board td.cell.ac + td.cell.ac,
+.board td.cell.wa + td.cell.wa {
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, .28);
+}
 .board .gold { color: var(--gold); }
 
 /* ---------- 提交卡片（管理后台） ---------- */

@@ -10,6 +10,14 @@ const state = {
   socket: null
 };
 
+/* ================= 会话失效处理：被踢下线时带提示回登录页 ================= */
+function sessionFail(err) {
+  API.clearToken();
+  const msg = (err && err.message) || '';
+  if (msg.includes('其他设备')) localStorage.setItem('acmath_kick_msg', msg);
+  location.href = 'index.html';
+}
+
 /* ================= 初始化 ================= */
 (async function init() {
   const role = tokenRole();
@@ -26,13 +34,14 @@ const state = {
   try {
     await loadContest();
   } catch (err) {
-    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
+    if (err.status === 401) { sessionFail(err); return; }
     document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
     toast(err.message, false);
     return;
   }
   connectSocket();
   bindTabs();
+  activateTab(storedTab('problems'));
   startClock();
   await refreshMine();
   renderProblems();
@@ -50,15 +59,24 @@ async function loadContest() {
   renderBanner();
 }
 
+/* ================= 刷新后恢复上次所在标签页 ================= */
+const CONTEST_TABS = ['problems', 'records', 'board'];
+function storedTab(def) {
+  const t = localStorage.getItem('acmath_tab');
+  return CONTEST_TABS.includes(t) ? t : def;
+}
+function activateTab(tab) {
+  state.tab = tab;
+  localStorage.setItem('acmath_tab', tab);
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.getElementById('tab-problems').classList.toggle('hidden', tab !== 'problems');
+  document.getElementById('tab-records').classList.toggle('hidden', tab !== 'records');
+  document.getElementById('tab-board').classList.toggle('hidden', tab !== 'board');
+}
+
 function bindTabs() {
   document.querySelectorAll('.tabs button').forEach(btn => {
-    btn.addEventListener('click', () => {
-      state.tab = btn.dataset.tab;
-      document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b === btn));
-      document.getElementById('tab-problems').classList.toggle('hidden', state.tab !== 'problems');
-      document.getElementById('tab-records').classList.toggle('hidden', state.tab !== 'records');
-      document.getElementById('tab-board').classList.toggle('hidden', state.tab !== 'board');
-    });
+    btn.addEventListener('click', () => activateTab(btn.dataset.tab));
   });
 }
 
@@ -111,7 +129,7 @@ async function refreshMine() {
   try {
     state.mine = await API.get('/api/submissions/mine');
   } catch (err) {
-    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; }
+    if (err.status === 401) sessionFail(err);
     throw err;
   }
 }
@@ -232,7 +250,7 @@ function openProblem(pid) {
       renderProblems();
       renderRecords();
     } catch (err) {
-      if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
+      if (err.status === 401) { sessionFail(err); return; }
       toast(err.message, false);
       btn.disabled = false;
     }
@@ -263,7 +281,7 @@ async function loadScoreboard() {
     state.scoreboard = await API.get('/api/scoreboard');
     renderBoard();
   } catch (err) {
-    if (err.status === 401) { API.clearToken(); location.href = 'index.html'; return; }
+    if (err.status === 401) { sessionFail(err); return; }
     document.getElementById('board').innerHTML = `<div class="empty-tip">排行榜加载失败：${esc(err.message)}</div>`;
   }
 }
@@ -291,7 +309,10 @@ function renderBoard() {
       if (d.solved) {
         // AC：绿色，显示首次通过用时；一血用亮绿描边（不用蓝色）
         cls = sb.firstBlood[p.id] === r.userId ? 'cell ac fb' : 'cell ac';
-        html = esc(d.time);
+        // 有错误尝试：用时缩小，上方显示 +N（N = AC 前的错误次数）
+        html = d.wrongs > 0
+          ? `<span class="stack"><span class="plus">+${d.wrongs}</span><span class="base">${esc(d.rawTime)}</span></span>`
+          : esc(d.time);
       } else if (d.wrongs > 0) {
         // 错误尝试：红色，显示 -次数
         cls = 'cell wa';

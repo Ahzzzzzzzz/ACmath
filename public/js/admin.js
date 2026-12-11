@@ -73,6 +73,9 @@ function enterDashboard() {
   document.getElementById('dashboard').classList.remove('hidden');
   bindTabs();
   connectSocket();
+  // 恢复上次的标签页（默认比赛管理）
+  const saved = localStorage.getItem('acmath_admin_tab');
+  activateTab(ADMIN_TABS.includes(saved) ? saved : 'contests');
   renderAll();
 }
 
@@ -85,7 +88,8 @@ function currentContestId() {
 async function loadContests(silent) {
   A.contests = await API.aget('/api/admin/contests');
   const sel = document.getElementById('contest-select');
-  const prev = sel.value;
+  // 优先恢复上次选中的比赛
+  const prev = sel.value || localStorage.getItem('acmath_admin_contest');
   sel.innerHTML = A.contests.map(c =>
     `<option value="${c.id}">#${c.id} ${esc(c.name)}（${c.status === 'upcoming' ? '未开始' : c.status === 'running' ? '进行中' : '已结束'}）</option>`
   ).join('');
@@ -93,14 +97,21 @@ async function loadContests(silent) {
   if (!silent) renderAll();
 }
 
+/* ================= 刷新后恢复上次所在标签页与所选比赛 ================= */
+const ADMIN_TABS = ['contests', 'problems', 'users', 'judge', 'exceptions', 'export'];
+function activateTab(tab) {
+  A.tab = tab;
+  localStorage.setItem('acmath_admin_tab', tab);
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('main section[id^="tab-"]').forEach(sec => {
+    sec.classList.toggle('hidden', sec.id !== 'tab-' + tab);
+  });
+}
+
 function bindTabs() {
   document.querySelectorAll('.tabs button').forEach(btn => {
     btn.addEventListener('click', () => {
-      A.tab = btn.dataset.tab;
-      document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('main section[id^="tab-"]').forEach(sec => {
-        sec.classList.toggle('hidden', sec.id !== 'tab-' + A.tab);
-      });
+      activateTab(btn.dataset.tab);
       renderTab();
     });
   });
@@ -565,8 +576,9 @@ function connectSocket() {
   });
 }
 
-/* 切换比赛时联动刷新 */
+/* 切换比赛时联动刷新，并记住选择（刷新后恢复） */
 document.getElementById('contest-select').addEventListener('change', async () => {
+  localStorage.setItem('acmath_admin_contest', document.getElementById('contest-select').value);
   await renderTab();
   refreshJudgeProblems();
 });

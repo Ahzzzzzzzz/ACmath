@@ -44,10 +44,11 @@ function computeScoreboard(contestId, now = Date.now()) {
       }
       if (ac) {
         solved++;
-        const min = (ac.submit_time - contest.start_time) / 60000 + wrongs * 20;
+        const base = (ac.submit_time - contest.start_time) / 60000;
+        const min = base + wrongs * 20;
         penalty += min;
         lastAc = Math.max(lastAc, ac.submit_time);
-        per[p.id] = { solved: true, wrongs, pending: 0, time: fmtTime(min), acTime: ac.submit_time };
+        per[p.id] = { solved: true, wrongs, pending: 0, time: fmtTime(min), rawTime: fmtTime(base), acTime: ac.submit_time };
       } else {
         per[p.id] = { solved: false, wrongs, pending };
       }

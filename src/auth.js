@@ -42,8 +42,10 @@ function checkAdminPassword(pwd) {
 function requireUser(req, res, next) {
   const payload = readToken(req);
   if (!payload || payload.role !== 'user') return res.status(401).json({ error: '未登录或登录已过期' });
-  const user = db.prepare('SELECT id, username, contest_id FROM users WHERE id = ?').get(payload.uid);
+  const user = db.prepare('SELECT id, username, contest_id, session_ver FROM users WHERE id = ?').get(payload.uid);
   if (!user) return res.status(401).json({ error: '账号不存在' });
+  // 单会话校验：会话版本不一致说明该账号已在其他设备重新登录
+  if (payload.ver !== user.session_ver) return res.status(401).json({ error: '该账号已在其他设备登录，请重新登录' });
   req.auth = payload;
   req.user = user;
   next();
@@ -55,8 +57,9 @@ function requireAnyUser(req, res, next) {
   if (!payload) return res.status(401).json({ error: '未登录' });
   req.auth = payload;
   if (payload.role === 'user') {
-    const user = db.prepare('SELECT id, username, contest_id FROM users WHERE id = ?').get(payload.uid);
+    const user = db.prepare('SELECT id, username, contest_id, session_ver FROM users WHERE id = ?').get(payload.uid);
     if (!user) return res.status(401).json({ error: '账号不存在' });
+    if (payload.ver !== user.session_ver) return res.status(401).json({ error: '该账号已在其他设备登录，请重新登录' });
     req.user = user;
   }
   next();

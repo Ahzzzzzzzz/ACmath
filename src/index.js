@@ -6,7 +6,7 @@ const express = require('express');
 const multer = require('multer');
 const { Server } = require('socket.io');
 const config = require('./config');
-require('./db');
+const db = require('./db');
 const { verify } = require('./auth');
 const authRoutes = require('./routes/auth');
 const contestantRoutes = require('./routes/contestant');
@@ -46,11 +46,15 @@ const server = http.createServer(app);
 const io = new Server(server);
 app.set('io', io);
 
-// Socket.IO 鉴权：选手进入自己比赛的房间，管理员进入 admin 房间
+// Socket.IO 鉴权：选手进入自己比赛的房间，管理员进入 admin 房间；选手单会话校验
 io.use((socket, next) => {
   const token = socket.handshake.auth && socket.handshake.auth.token;
   const payload = verify(token);
   if (!payload) return next(new Error('unauthorized'));
+  if (payload.role === 'user') {
+    const u = db.prepare('SELECT session_ver FROM users WHERE id = ?').get(payload.uid);
+    if (!u || payload.ver !== u.session_ver) return next(new Error('unauthorized'));
+  }
   socket.data.auth = payload;
   next();
 });

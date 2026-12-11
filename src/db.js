@@ -56,4 +56,10 @@ CREATE INDEX IF NOT EXISTS idx_sub_contest ON submissions(contest_id);
 CREATE INDEX IF NOT EXISTS idx_sub_user ON submissions(user_id);
 `);
 
+// 迁移：单会话版本号（同一账号同时只允许一个登录，新登录踢掉旧会话）
+const userCols = db.prepare('PRAGMA table_info(users)').all().map(c => c.name);
+if (!userCols.includes('session_ver')) {
+  db.exec('ALTER TABLE users ADD COLUMN session_ver INTEGER NOT NULL DEFAULT 0');
+}
+
 module.exports = db;

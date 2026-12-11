@@ -1,6 +1,12 @@
 'use strict';
 
 (async function init() {
+  // 被踢下线的提示（该账号已在其他设备登录）
+  const kick = localStorage.getItem('acmath_kick_msg');
+  if (kick) {
+    localStorage.removeItem('acmath_kick_msg');
+    setTimeout(() => toast(kick, false), 400);
+  }
   // 只有选手令牌才跳转到比赛页；管理员令牌停留在本页（公开比赛列表）
   if (tokenRole() === 'user') { location.href = 'contest.html'; return; }
   const listEl = document.getElementById('contest-list');

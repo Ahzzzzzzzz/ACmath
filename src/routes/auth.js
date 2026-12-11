@@ -33,8 +33,8 @@ router.get('/contests', (req, res) => {
   res.json(list);
 });
 
-// 选手登录：比赛 + 密码
-router.post('/login', loginRateLimit, (req, res) => {
+// 选手登录：比赛 + 密码（同一账号同时只允许一个会话：新登录踢掉旧登录）
+router.post('/login', loginRateLimit, async (req, res) => {
   const id = parseInt(req.body && req.body.contest_id, 10);
   const pwd = String((req.body && req.body.password) || '').trim();
   if (!id || !pwd) return res.status(400).json({ error: '请选择比赛并输入密码' });
@@ -44,7 +44,19 @@ router.post('/login', loginRateLimit, (req, res) => {
     return res.status(403).json({ error: '密码错误' });
   }
   loginSucceeded(req);
-  const token = sign({ uid: user.id, contest_id: user.contest_id, role: 'user' }, 24 * 3600);
+  // 单会话：会话版本 +1，使该账号之前的所有登录令牌失效（新登录踢掉旧登录）
+  db.prepare('UPDATE users SET session_ver = session_ver + 1 WHERE id = ?').run(user.id);
+  const ver = db.prepare('SELECT session_ver FROM users WHERE id = ?').get(user.id).session_ver;
+  const token = sign({ uid: user.id, contest_id: user.contest_id, role: 'user', ver }, 24 * 3600);
+  // 断开该账号的旧 Socket 实时连接
+  const io = req.app.get('io');
+  try {
+    const sockets = await io.fetchSockets();
+    for (const s of sockets) {
+      const a = s.data && s.data.auth;
+      if (a && a.role === 'user' && a.uid === user.id) s.disconnect(true);
+    }
+  } catch (e) { /* 忽略连接层错误 */ }
   res.json({ token, needs_username: !user.username, username: user.username });
 });
 

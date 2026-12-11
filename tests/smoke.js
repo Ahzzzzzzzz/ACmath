@@ -106,6 +106,14 @@ function fileForm(problemId, filePath, field = 'image') {
   r = await api('POST', '/api/login', { contest_id: cid, password: 'badpwd' });
   ok(r.status === 403, '错误选手密码被拒绝');
 
+  // 5.5 单会话：同一账号再次登录后，旧会话被踢下线
+  r = await api('POST', '/api/login', { contest_id: cid, password: pwd3 });
+  const t3b = r.data.token;
+  r = await api('GET', '/api/contest', null, t3);
+  ok(r.status === 401 && /其他设备/.test(r.data.error), '同一账号再次登录后，旧会话被踢下线');
+  r = await api('GET', '/api/contest', null, t3b);
+  ok(r.status === 200, '新会话可正常使用');
+
   // 6. 实时排行榜推送
   console.log('[3] 提交、判题与实时推送');
   const s1 = io(BASE, { auth: { token: t1 }, transports: ['websocket'] });

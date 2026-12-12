@@ -1,7 +1,7 @@
 'use strict';
 const express = require('express');
 const db = require('../db');
-const { sign, requireUser, checkAdminPassword } = require('../auth');
+const { sign, requireUser, checkAdminPassword, findSubAdminByPassword } = require('../auth');
 const { contestStatus, broadcastScoreboard } = require('../scoreboard');
 
 const router = express.Router();
@@ -82,15 +82,32 @@ router.post('/username', requireUser, (req, res) => {
   res.json({ username: raw });
 });
 
-// 管理员登录（密码在 .env 的 ADMIN_PASSWORD 配置；未配置时使用首次启动自动生成的随机密码）
+// 管理员登录：主管理员使用本机配置密码（.env 的 ADMIN_PASSWORD 或自动生成）；次管理员使用主管理员生成的密码
 router.post('/admin/login', loginRateLimit, (req, res) => {
   const pwd = String((req.body && req.body.password) || '');
-  if (!checkAdminPassword(pwd)) {
-    loginFailed(req);
-    return res.status(403).json({ error: '管理员密码错误' });
+  if (checkAdminPassword(pwd)) {
+    loginSucceeded(req);
+    return res.json({
+      token: sign({ role: 'admin', admin_type: 'primary' }, 7 * 24 * 3600),
+      admin_type: 'primary',
+      is_primary: true,
+      label: ''
+    });
   }
-  loginSucceeded(req);
-  res.json({ token: sign({ role: 'admin' }, 7 * 24 * 3600) });
+  const sub = findSubAdminByPassword(pwd);
+  if (sub) {
+    loginSucceeded(req);
+    db.prepare('UPDATE sub_admins SET last_login_at = ? WHERE id = ?').run(Date.now(), sub.id);
+    return res.json({
+      token: sign({ role: 'admin', admin_type: 'sub', sub_admin_id: sub.id }, 7 * 24 * 3600),
+      admin_type: 'sub',
+      is_primary: false,
+      sub_admin_id: sub.id,
+      label: sub.label || ''
+    });
+  }
+  loginFailed(req);
+  return res.status(403).json({ error: '管理员密码错误' });
 });
 
 module.exports = router;

@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
-const { requireAdmin } = require('../auth');
+const { requireAdmin, requirePrimaryAdmin, checkAdminPassword } = require('../auth');
 const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
 const { buildUserReport, buildUserReportBuffer } = require('../pdf');
@@ -123,6 +123,70 @@ async function detectCpolarTunnels() {
     lanUrls
   };
 }
+
+/* ============ 当前管理员身份 ============ */
+
+router.get('/me', (req, res) => {
+  res.json({
+    admin_type: req.auth.admin_type,
+    is_primary: req.auth.admin_type === 'primary',
+    sub_admin_id: req.auth.sub_admin_id || null,
+    label: req.auth.label || ''
+  });
+});
+
+/* ============ 次管理员管理（仅主管理员可用） ============ */
+
+router.get('/sub-admins', requirePrimaryAdmin, (req, res) => {
+  const rows = db.prepare('SELECT id, password, label, created_at, last_login_at FROM sub_admins ORDER BY id DESC').all();
+  res.json(rows);
+});
+
+router.post('/sub-admins/generate', requirePrimaryAdmin, (req, res) => {
+  const count = Math.min(Math.max(parseInt(req.body && req.body.count, 10) || 1, 1), 20);
+  const len = Math.min(Math.max(parseInt(req.body && req.body.length, 10) || 10, 6), 20);
+  const rawLabel = String((req.body && req.body.label) || '').trim().slice(0, 30);
+  const created = [];
+  for (let i = 0; i < count; i++) {
+    const label = rawLabel ? (count > 1 ? `${rawLabel} #${i + 1}` : rawLabel) : '';
+    let ok = false;
+    for (let t = 0; t < 15 && !ok; t++) {
+      const pwd = randomPassword(len);
+      if (checkAdminPassword(pwd)) continue; // 绝不与主管理员密码相同
+      try {
+        const now = Date.now();
+        const info = db.prepare('INSERT INTO sub_admins (password, label, created_at) VALUES (?, ?, ?)').run(pwd, label, now);
+        created.push({ id: Number(info.lastInsertRowid), password: pwd, label, created_at: now, last_login_at: null });
+        ok = true;
+      } catch { /* 碰撞重试 */ }
+    }
+  }
+  res.json({ created });
+});
+
+router.delete('/sub-admins/:id', requirePrimaryAdmin, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!id) return res.status(400).json({ error: '参数错误' });
+  const row = db.prepare('SELECT id FROM sub_admins WHERE id = ?').get(id);
+  if (!row) return res.status(404).json({ error: '次管理员密码不存在' });
+  db.prepare('DELETE FROM sub_admins WHERE id = ?').run(row.id);
+  // 立即通知并断开该次管理员的所有实时连接
+  const io = req.app.get('io');
+  if (io) {
+    try {
+      const sockets = await io.fetchSockets();
+      for (const s of sockets) {
+        const a = s.data && s.data.auth;
+        if (a && a.role === 'admin' && a.admin_type === 'sub' && a.sub_admin_id === row.id) {
+          s.leave('admin');
+          s.emit('admin-revoked', { reason: '次管理员密码已被主管理员删除，已退出登录' });
+          setTimeout(() => { try { s.disconnect(true); } catch { /* 忽略 */ } }, 150);
+        }
+      }
+    } catch { /* 忽略连接层错误 */ }
+  }
+  res.json({ ok: true });
+});
 
 /* ============ 公网地址与实时榜单 ============ */
 

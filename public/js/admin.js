@@ -4,27 +4,100 @@ const A = {
   contests: [],
   problems: [],
   users: [],
+  subAdmins: [],
+  subAdminGenList: [],
   scoreboard: null,
   publicUrl: null,
   socket: null,
   tab: 'contests',
   genList: [],
-  tabsBound: false
+  tabsBound: false,
+  adminType: null,      // 'primary' | 'sub'
+  isPrimary: false,
+  adminLabel: ''
 };
 
-/* ================= 登录态 ================= */
-function showLogin() {
-  if (A.socket) { try { A.socket.close(); } catch { /* 忽略 */ } A.socket = null; }
-  document.getElementById('dashboard').classList.add('hidden');
-  document.getElementById('login-panel').classList.remove('hidden');
-  setTimeout(() => document.getElementById('admin-pwd').focus(), 50);
+/* ================= 登录态与角色 ================= */
+function clearSubAdminView() {
+  A.subAdmins = [];
+  A.subAdminGenList = [];
+  const resEl = document.getElementById('sa-result');
+  const opsEl = document.getElementById('sa-ops');
+  const bodyEl = document.getElementById('subadmins-body');
+  if (resEl) { resEl.textContent = ''; resEl.classList.add('hidden'); }
+  if (opsEl) opsEl.classList.add('hidden');
+  if (bodyEl) bodyEl.innerHTML = '';
 }
 
-// 统一错误处理：401 表示管理登录过期，自动回到登录页
+function applyAdminRole(info) {
+  const isPrimary = !!(info && (info.is_primary === true || info.admin_type === 'primary'));
+  A.adminType = isPrimary ? 'primary' : 'sub';
+  A.isPrimary = isPrimary;
+  A.adminLabel = (info && info.label) ? String(info.label) : '';
+
+  const subEl = document.getElementById('admin-subtitle');
+  const badgeEl = document.getElementById('admin-role-badge');
+  const tabBtn = document.getElementById('tab-btn-subadmins');
+  const tabSec = document.getElementById('tab-subadmins');
+  const fn = document.querySelector('.footer-note');
+
+  if (isPrimary) {
+    document.title = '主管理员后台 · ACmath';
+    if (subEl) subEl.textContent = '主管理员后台';
+    if (badgeEl) {
+      badgeEl.textContent = '主管理员';
+      badgeEl.className = 'role-badge primary';
+    }
+    if (tabBtn) tabBtn.classList.remove('hidden');
+    if (fn) fn.textContent = `ACmath v${AC_VERSION} · 主管理员后台`;
+  } else {
+    document.title = '次管理员后台 · ACmath';
+    if (subEl) subEl.textContent = '次管理员后台';
+    if (badgeEl) {
+      badgeEl.textContent = A.adminLabel ? `次管理员 · ${A.adminLabel}` : '次管理员';
+      badgeEl.className = 'role-badge sub';
+    }
+    if (tabBtn) tabBtn.classList.add('hidden');
+    if (tabSec) tabSec.classList.add('hidden');
+    clearSubAdminView();
+    if (fn) fn.textContent = `ACmath v${AC_VERSION} · 次管理员后台`;
+  }
+}
+
+function showLogin() {
+  if (A.socket) { try { A.socket.close(); } catch { /* 忽略 */ } A.socket = null; }
+  A.adminType = null;
+  A.isPrimary = false;
+  A.adminLabel = '';
+  clearSubAdminView();
+  document.title = '管理后台 · ACmath';
+  const subEl = document.getElementById('admin-subtitle');
+  const badgeEl = document.getElementById('admin-role-badge');
+  const tabBtn = document.getElementById('tab-btn-subadmins');
+  const tabSec = document.getElementById('tab-subadmins');
+  const logoutEl = document.getElementById('logout');
+  const fn = document.querySelector('.footer-note');
+  if (subEl) subEl.textContent = '管理后台';
+  if (badgeEl) { badgeEl.textContent = ''; badgeEl.className = 'role-badge hidden'; }
+  if (tabBtn) tabBtn.classList.add('hidden');
+  if (tabSec) tabSec.classList.add('hidden');
+  if (logoutEl) logoutEl.classList.add('hidden');
+  if (fn) fn.textContent = `ACmath v${AC_VERSION} · 管理后台`;
+
+  document.getElementById('dashboard').classList.add('hidden');
+  document.getElementById('login-panel').classList.remove('hidden');
+  const pwdEl = document.getElementById('admin-pwd');
+  const btnEl = document.getElementById('admin-login-btn');
+  if (pwdEl) pwdEl.value = '';
+  if (btnEl) btnEl.disabled = false;
+  setTimeout(() => pwdEl && pwdEl.focus(), 50);
+}
+
+// 统一错误处理：401 表示管理登录过期或次管理员密码被删除，自动回到登录页
 function handleErr(err, fallback) {
   if (err && err.status === 401) {
     API.clearAdminToken();
-    toast('管理员登录已过期，请重新登录', false);
+    toast((err && err.message) || '管理员登录已过期，请重新登录', false);
     showLogin();
   } else {
     toast((err && err.message) || fallback || '操作失败', false);
@@ -46,7 +119,9 @@ function handleErr(err, fallback) {
 
   if (API.adminToken()) {
     try {
-      await loadContests(true); // token 无效会抛 401
+      const me = await API.aget('/api/admin/me'); // 校验 token 并获取主/次管理员身份
+      applyAdminRole(me);
+      await loadContests(true);
       enterDashboard();
       return;
     } catch (err) {
@@ -57,29 +132,36 @@ function handleErr(err, fallback) {
 })();
 
 async function doLogin() {
-  const pwd = document.getElementById('admin-pwd').value;
+  const pwdEl = document.getElementById('admin-pwd');
+  const pwd = pwdEl.value;
   const btn = document.getElementById('admin-login-btn');
   btn.disabled = true;
   try {
     const data = await API.post('/api/admin/login', { password: pwd });
     API.setAdminToken(data.token);
+    pwdEl.value = '';
+    applyAdminRole(data);
     document.getElementById('login-panel').classList.add('hidden');
     await loadContests(true);
     enterDashboard();
   } catch (err) {
     toast((err && err.message) || '登录失败', false);
+  } finally {
     btn.disabled = false;
   }
 }
 
 function enterDashboard() {
   document.getElementById('dashboard').classList.remove('hidden');
+  const logoutEl = document.getElementById('logout');
+  if (logoutEl) logoutEl.classList.remove('hidden');
   bindTabs();
   connectSocket();
   loadTunnel();
-  // 恢复上次的标签页（默认比赛管理）
+  // 恢复上次的标签页（次管理员不可恢复到次管理员管理页）
   const saved = localStorage.getItem('acmath_admin_tab');
-  activateTab(ADMIN_TABS.includes(saved) ? saved : 'contests');
+  const allowed = availableTabs();
+  activateTab(allowed.includes(saved) ? saved : 'contests');
   renderAll();
 }
 
@@ -161,13 +243,18 @@ async function loadContests(silent) {
 }
 
 /* ================= 刷新后恢复上次所在标签页与所选比赛 ================= */
-const ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions', 'export'];
+const BASE_ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions', 'export'];
+function availableTabs() {
+  return A.isPrimary ? [...BASE_ADMIN_TABS, 'subadmins'] : BASE_ADMIN_TABS;
+}
 function activateTab(tab) {
-  A.tab = tab;
-  localStorage.setItem('acmath_admin_tab', tab);
-  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  const allowed = availableTabs();
+  const target = allowed.includes(tab) ? tab : 'contests';
+  A.tab = target;
+  localStorage.setItem('acmath_admin_tab', target);
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === target));
   document.querySelectorAll('main section[id^="tab-"]').forEach(sec => {
-    sec.classList.toggle('hidden', sec.id !== 'tab-' + tab);
+    sec.classList.toggle('hidden', sec.id !== 'tab-' + target);
   });
 }
 
@@ -190,6 +277,7 @@ async function renderAll() {
   await renderJudge();
   await renderExceptions();
   await renderExport();
+  if (A.isPrimary) await renderSubAdmins();
 }
 
 function renderTab() {
@@ -200,6 +288,7 @@ function renderTab() {
   if (A.tab === 'judge') renderJudge();
   if (A.tab === 'exceptions') renderExceptions();
   if (A.tab === 'export') renderExport();
+  if (A.tab === 'subadmins' && A.isPrimary) renderSubAdmins();
 }
 
 /* ================= 比赛管理 ================= */
@@ -803,11 +892,104 @@ document.getElementById('x-download-all').addEventListener('click', async () => 
   }
 });
 
+/* ================= 次管理员管理（仅主管理员） ================= */
+async function renderSubAdmins() {
+  if (!A.isPrimary) return;
+  const body = document.getElementById('subadmins-body');
+  if (!body) return;
+  try {
+    A.subAdmins = await API.aget('/api/admin/sub-admins');
+  } catch (err) { handleErr(err); return; }
+  if (!A.subAdmins.length) {
+    body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">暂无次管理员密码，可在上方生成</td></tr>';
+    return;
+  }
+  body.innerHTML = A.subAdmins.map(sa => `
+    <tr>
+      <td>${sa.id}</td>
+      <td style="font-family:Consolas,monospace;font-weight:600">${esc(sa.password)}</td>
+      <td>${esc(sa.label || '—')}</td>
+      <td>${fmtDate(sa.created_at)}</td>
+      <td>${sa.last_login_at ? fmtDate(sa.last_login_at) : '<span style="color:var(--muted)">从未登录</span>'}</td>
+      <td>
+        <button class="btn ghost sm" data-sa-copy="${sa.id}">复制密码</button>
+        <button class="btn red sm" data-sa-del="${sa.id}">删除</button>
+      </td>
+    </tr>`).join('');
+  body.querySelectorAll('[data-sa-copy]').forEach(b => b.addEventListener('click', async () => {
+    const row = A.subAdmins.find(x => String(x.id) === b.dataset.saCopy);
+    if (!row) return;
+    await copyText(row.password);
+    toast('已复制次管理员密码');
+  }));
+  body.querySelectorAll('[data-sa-del]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('删除该次管理员密码后，使用此密码登录的次管理员将立即失效并退出登录，确定删除？')) return;
+    try {
+      await API.adel('/api/admin/sub-admins/' + b.dataset.saDel);
+      toast('已删除次管理员密码');
+      await renderSubAdmins();
+    } catch (err) { handleErr(err); }
+  }));
+}
+
+document.getElementById('sa-go').addEventListener('click', async () => {
+  if (!A.isPrimary) return;
+  const label = document.getElementById('sa-label').value.trim();
+  const count = parseInt(document.getElementById('sa-count').value, 10) || 1;
+  const length = parseInt(document.getElementById('sa-len').value, 10) || 10;
+  try {
+    const data = await API.apost('/api/admin/sub-admins/generate', { label, count, length });
+    const created = (data && data.created) || [];
+    A.subAdminGenList = created;
+    if (!created.length) { toast('生成失败，请重试', false); return; }
+    const resEl = document.getElementById('sa-result');
+    resEl.classList.remove('hidden');
+    resEl.textContent = created.map(x => x.label ? `${x.label}：${x.password}` : x.password).join('　');
+    document.getElementById('sa-ops').classList.remove('hidden');
+    document.getElementById('sa-label').value = '';
+    toast(`已生成 ${created.length} 个次管理员密码`);
+    await renderSubAdmins();
+  } catch (err) { handleErr(err); }
+});
+
+document.getElementById('sa-copy').addEventListener('click', async () => {
+  if (!A.subAdminGenList.length) return;
+  await copyText(A.subAdminGenList.map(x => x.password).join('\n'));
+  toast('已复制本次生成的次管理员密码');
+});
+
+document.getElementById('sa-copy-guide').addEventListener('click', async () => {
+  if (!A.subAdminGenList.length) return;
+  const baseUrl = (A.publicUrl || location.origin).replace(/\/$/, '');
+  const lines = [
+    `ACmath 次管理员后台：${baseUrl}/admin.html`,
+    ...A.subAdminGenList.map(x => x.label ? `次管理员密码（${x.label}）：${x.password}` : `次管理员密码：${x.password}`)
+  ];
+  await copyText(lines.join('\n'));
+  toast('已复制次管理员登录指引');
+});
+
+document.getElementById('sa-refresh').addEventListener('click', () => {
+  if (A.isPrimary) renderSubAdmins();
+});
+
 /* ================= 实时更新 ================= */
 function connectSocket() {
   if (A.socket) return;
   const socket = io({ auth: { token: API.adminToken() } });
   A.socket = socket;
+  socket.on('admin-revoked', data => {
+    API.clearAdminToken();
+    toast((data && data.reason) || '次管理员密码已被删除，已退出登录', false);
+    showLogin();
+  });
+  socket.on('connect_error', err => {
+    if (err && err.message === 'unauthorized' && API.adminToken()) {
+      API.clearAdminToken();
+      toast('管理员登录已失效，请重新登录', false);
+      showLogin();
+    }
+  });
   socket.on('submission-new', () => {
     if (A.tab === 'judge' || A.tab === 'exceptions') renderTab();
     if (A.tab === 'users') renderUsers();

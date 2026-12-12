@@ -4,23 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.3.4">
+  <link rel="stylesheet" href="css/style.css?v=0.4.4">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">AC<span>math</span></div>
-    <div class="sub">管理后台</div>
+    <div class="sub" id="admin-subtitle">管理后台</div>
+    <span class="role-badge hidden" id="admin-role-badge"></span>
     <div class="spacer"></div>
     <a class="btn-link" href="index.html">选手入口</a>
-    <a class="btn-link" href="#" id="logout">退出登录</a>
+    <a class="btn-link hidden" href="#" id="logout">退出登录</a>
   </header>
 
   <main class="container">
     <!-- 登录 -->
     <div id="login-panel" class="card admin-login hidden">
       <h2>管理员登录</h2>
+      <p class="login-hint">使用主管理员密码进入主管理员后台；使用次管理员密码进入次管理员界面。</p>
       <label>管理员密码</label>
-      <input type="password" id="admin-pwd" placeholder="请输入管理员密码" autocomplete="off">
+      <input type="password" id="admin-pwd" placeholder="请输入主管理员或次管理员密码" autocomplete="off">
       <div class="actions" style="margin-top:16px;justify-content:flex-end">
         <button class="btn" id="admin-login-btn">登录</button>
       </div>
@@ -55,6 +57,7 @@
         <button data-tab="judge">判题中心</button>
         <button data-tab="exceptions">异常处理</button>
         <button data-tab="export">导出报告</button>
+        <button data-tab="subadmins" id="tab-btn-subadmins" class="hidden">次管理员</button>
       </nav>
 
       <!-- 比赛管理 -->
@@ -199,13 +202,46 @@
           </div>
         </div>
       </section>
+
+      <!-- 次管理员管理（仅主管理员可见） -->
+      <section id="tab-subadmins" class="hidden">
+        <div class="card">
+          <h2>生成次管理员密码</h2>
+          <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
+            他人凭次管理员密码登录管理后台即可进入次管理员界面，拥有除管理次管理员密码外的全部管理功能。删除密码后，对应次管理员将立即失效并退出登录。
+          </p>
+          <div class="form-row">
+            <div class="grow-2"><label>备注（可选，便于区分）</label><input type="text" id="sa-label" placeholder="如：助教张三" maxlength="30"></div>
+            <div><label>生成数量（1~20）</label><input type="number" id="sa-count" value="1" min="1" max="20"></div>
+            <div><label>密码长度（6~20）</label><input type="number" id="sa-len" value="10" min="6" max="20"></div>
+            <div><button class="btn" id="sa-go">生成密码</button></div>
+          </div>
+          <div class="gen-list hidden" id="sa-result"></div>
+          <div class="actions hidden" id="sa-ops" style="margin-top:10px;justify-content:flex-start">
+            <button class="btn ghost sm" id="sa-copy">复制本次密码</button>
+            <button class="btn ghost sm" id="sa-copy-guide">复制登录指引（含地址）</button>
+          </div>
+        </div>
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px">
+            <h2 style="margin-bottom:0">次管理员密码列表</h2>
+            <button class="btn ghost sm" id="sa-refresh">刷新</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>次管理员密码</th><th>备注</th><th>创建时间</th><th>最近登录</th><th>操作</th></tr></thead>
+              <tbody id="subadmins-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.3.4"></script>
-  <script src="js/admin.js?v=0.3.4"></script>
+  <script src="js/common.js?v=0.4.4"></script>
+  <script src="js/admin.js?v=0.4.4"></script>
 </body>
 </html>

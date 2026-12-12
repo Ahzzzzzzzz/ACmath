@@ -53,6 +53,14 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 CREATE INDEX IF NOT EXISTS idx_sub_contest ON submissions(contest_id);
 CREATE INDEX IF NOT EXISTS idx_sub_user ON submissions(user_id);
+
+CREATE TABLE IF NOT EXISTS sub_admins (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  password TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
+  last_login_at INTEGER
+);
 `);
 
 // 迁移：用户名唯一索引从全局改为按比赛隔离（允许老选手在新比赛复用同名）

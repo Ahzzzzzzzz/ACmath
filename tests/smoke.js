@@ -56,8 +56,10 @@ function fileForm(problemId, filePath, field = 'image') {
   // 1. 管理员登录
   console.log('[1] 管理员与比赛');
   let r = await api('POST', '/api/admin/login', { password: ADMIN_PWD });
-  ok(r.status === 200 && r.data.token, '管理员登录成功');
+  ok(r.status === 200 && r.data.token && r.data.admin_type === 'primary' && r.data.is_primary === true, '主管理员登录成功');
   const admin = r.data.token;
+  r = await api('GET', '/api/admin/me', null, admin);
+  ok(r.status === 200 && r.data.admin_type === 'primary' && r.data.is_primary === true, '主管理员身份接口正确');
   r = await api('POST', '/api/admin/login', { password: 'wrong' });
   ok(r.status === 403, '错误管理员密码被拒绝');
 
@@ -228,6 +230,81 @@ function fileForm(problemId, filePath, field = 'image') {
   r = await api('POST', '/api/login', { contest_id: pastCid, password: r.data[0].password });
   r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, r.data.token);
   ok(r.status === 403 && /已结束/.test(r.data.error), '比赛已结束不能提交');
+
+  // 14. 次管理员生成、登录、权限与删除失效
+  console.log('[9] 次管理员全流程');
+  r = await api('POST', '/api/admin/sub-admins/generate', { count: 2, length: 10, label: '助教' + SUF }, admin);
+  ok(r.status === 200 && Array.isArray(r.data.created) && r.data.created.length === 2, '主管理员生成 2 个次管理员密码');
+  const [sa1, sa2] = r.data.created;
+  ok(/^[A-Za-z0-9]{10}$/.test(sa1.password) && sa1.password !== sa2.password, '次管理员密码格式正确且互不相同');
+  r = await api('GET', '/api/admin/sub-admins', null, admin);
+  ok(r.status === 200 && r.data.some(x => x.id === sa1.id && x.password === sa1.password), '主管理员可查看次管理员密码列表');
+
+  // 次管理员登录
+  r = await api('POST', '/api/admin/login', { password: sa1.password });
+  ok(r.status === 200 && r.data.token && r.data.admin_type === 'sub' && r.data.is_primary === false, '次管理员密码登录成功');
+  const subToken = r.data.token;
+  r = await api('GET', '/api/admin/me', null, subToken);
+  ok(r.status === 200 && r.data.admin_type === 'sub' && r.data.is_primary === false && r.data.sub_admin_id === sa1.id, '次管理员身份接口正确');
+
+  // 次管理员不能查看/生成/删除次管理员密码
+  r = await api('GET', '/api/admin/sub-admins', null, subToken);
+  ok(r.status === 403, '次管理员不能查看次管理员密码列表');
+  r = await api('POST', '/api/admin/sub-admins/generate', { count: 1, length: 10 }, subToken);
+  ok(r.status === 403, '次管理员不能生成次管理员密码');
+  r = await api('DELETE', `/api/admin/sub-admins/${sa2.id}`, null, subToken);
+  ok(r.status === 403, '次管理员不能删除次管理员密码');
+
+  // 次管理员具备其余全部管理功能
+  r = await api('POST', '/api/admin/contests', { name: '次管理员测试赛' + SUF, start_time: now - 60000, end_time: now + 3600000 }, subToken);
+  ok(r.status === 200 && r.data.id, '次管理员可创建比赛');
+  const subCid = r.data.id;
+  r = await api('PUT', `/api/admin/contests/${subCid}`, { name: '次管理员改名赛' + SUF }, subToken);
+  ok(r.status === 200, '次管理员可编辑比赛');
+  r = await api('POST', '/api/admin/problems', { contest_id: subCid, type: 'blank', title: '次管题目', answer_text: '42' }, subToken);
+  ok(r.status === 200 && r.data.letter === 'A', '次管理员可添加题目');
+  r = await api('POST', '/api/admin/users/generate', { contest_id: subCid, count: 1, length: 8 }, subToken);
+  ok(r.status === 200 && r.data.created.length === 1, '次管理员可生成选手密码');
+  r = await api('GET', `/api/admin/scoreboard?contest_id=${cid}`, null, subToken);
+  ok(r.status === 200 && Array.isArray(r.data.rows), '次管理员可查看实时榜单');
+  r = await api('GET', `/api/admin/submissions?contest_id=${cid}`, null, subToken);
+  ok(r.status === 200 && r.data.length >= 1, '次管理员可查看提交记录');
+  r = await api('POST', `/api/admin/submissions/${r.data[0].id}/judge`, { verdict: 'AC', reason: '次管理员手动判定' }, subToken);
+  ok(r.status === 200, '次管理员可手动判题');
+  const subStmtRes = await fetch(`${BASE}/api/files/statements/${stmtFile}?token=${subToken}`);
+  ok(subStmtRes.status === 200, '次管理员可查看题面图片');
+  const subPdfRes = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${subToken}`);
+  ok(subPdfRes.status === 200, '次管理员可导出选手报告 PDF');
+  r = await api('DELETE', `/api/admin/contests/${subCid}`, null, subToken);
+  ok(r.status === 200, '次管理员可删除比赛');
+
+  // 连接次管理员 Socket，验证主管理员删除次管理员密码后实时踢下线 + 令牌失效 + 无法再次登录
+  const subSock = io(BASE, { auth: { token: subToken }, transports: ['websocket'] });
+  let subRevoked = false;
+  subSock.on('admin-revoked', () => { subRevoked = true; });
+  await new Promise(res => { subSock.on('connect', res); setTimeout(res, 3000); });
+  ok(subSock.connected, '次管理员实时连接建立成功');
+
+  r = await api('DELETE', `/api/admin/sub-admins/${sa1.id}`, null, admin);
+  ok(r.status === 200, '主管理员删除次管理员密码');
+  await new Promise(res => setTimeout(res, 400));
+  ok(subRevoked && !subSock.connected, '删除后次管理员实时连接收到失效通知并断开');
+  subSock.close();
+
+  r = await api('GET', '/api/admin/me', null, subToken);
+  ok(r.status === 401, '删除后原次管理员令牌调用 /api/admin/me 立即失效');
+  r = await api('GET', '/api/admin/contests', null, subToken);
+  ok(r.status === 401, '删除后原次管理员令牌调用业务接口立即失效');
+  const revokedStmtRes = await fetch(`${BASE}/api/files/statements/${stmtFile}?token=${subToken}`);
+  ok(revokedStmtRes.status === 401, '删除后原次管理员令牌无法再访问题面文件');
+  r = await api('POST', '/api/admin/login', { password: sa1.password });
+  ok(r.status === 403, '已删除的次管理员密码无法再次登录');
+
+  // 另一条未删除的次管理员密码仍有效，随后清理
+  r = await api('POST', '/api/admin/login', { password: sa2.password });
+  ok(r.status === 200 && r.data.admin_type === 'sub', '未删除的另一条次管理员密码仍可正常登录');
+  r = await api('DELETE', `/api/admin/sub-admins/${sa2.id}`, null, admin);
+  ok(r.status === 200, '清理第二条测试次管理员密码');
 
   // 清理：删除测试赛（验证级联删除）
   r = await api('DELETE', `/api/admin/contests/${futureCid}`, null, admin);

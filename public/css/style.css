@@ -53,6 +53,25 @@ a { color: var(--brand); text-decoration: none; }
 .topbar .who { font-size: 14px; }
 .topbar .btn-link { color: #fff; opacity: .9; font-size: 13px; border: 1px solid rgba(255,255,255,.5); padding: 4px 10px; border-radius: 6px; }
 .topbar .btn-link:hover { background: rgba(255,255,255,.12); }
+.topbar .role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .3px;
+}
+.topbar .role-badge.primary {
+  background: rgba(242, 178, 3, .22);
+  color: #fde68a;
+  border: 1px solid rgba(242, 178, 3, .55);
+}
+.topbar .role-badge.sub {
+  background: rgba(255, 255, 255, .16);
+  color: #e0f2fe;
+  border: 1px solid rgba(255, 255, 255, .35);
+}
 
 /* ---------- 布局 ---------- */
 .container { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
@@ -156,7 +175,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px
 .preview-img { max-width: 100%; max-height: 260px; border: 1px solid var(--line); border-radius: 10px; margin-top: 10px; }
 
 /* ---------- 标签页 ---------- */
-.tabs { display: flex; gap: 8px; margin-bottom: 18px; border-bottom: 2px solid var(--line); }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; border-bottom: 2px solid var(--line); }
 .tabs button {
   border: none; background: none; cursor: pointer;
   padding: 10px 18px; font-size: 15px; color: var(--muted);
@@ -593,7 +612,8 @@ th { color: var(--muted); font-weight: 600; font-size: 13px; background: #f8fafc
 .banner.ended { background: #f0f0f0; color: #666; }
 .banner.upcoming { background: #eef2f7; color: #47536a; }
 
-.admin-login { max-width: 380px; margin: 80px auto; }
+.admin-login { max-width: 400px; margin: 80px auto; }
+.login-hint { font-size: 13px; color: var(--muted); line-height: 1.5; margin-bottom: 12px; }
 .footer-note { text-align: center; color: var(--muted); font-size: 12px; margin: 24px 0; }
 
 /* ---------- cpolar 公网地址状态栏（管理后台） ---------- */

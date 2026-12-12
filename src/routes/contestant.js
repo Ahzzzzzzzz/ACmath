@@ -7,8 +7,9 @@ const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
 const { requireUser, requireAnyUser } = require('../auth');
-const { computeScoreboard, contestStatus } = require('../scoreboard');
+const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
+const { buildUserReportBuffer } = require('../pdf');
 
 const router = express.Router();
 
@@ -47,15 +48,37 @@ router.get('/scoreboard', requireUser, (req, res) => {
   res.json(sb);
 });
 
-// 我的提交记录（赛时不显示判题理由，仅返回时间与判定结果）
+// 我的提交记录（赛时不返回判题理由；比赛结束后自动解锁 judge_reason 供选手自助查看）
 router.get('/submissions/mine', requireUser, (req, res) => {
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+  const ended = !!(contest && contestStatus(contest) === 'ended');
+  const cols = ended
+    ? 's.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.judge_reason, s.judged_by, s.submit_time, s.judged_time, p.letter, p.title, p.type'
+    : 's.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.submit_time, s.judged_time, p.letter, p.title, p.type';
   const rows = db.prepare(`
-    SELECT s.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.submit_time, s.judged_time,
-           p.letter, p.title, p.type
+    SELECT ${cols}
     FROM submissions s JOIN problems p ON p.id = s.problem_id
     WHERE s.user_id = ? ORDER BY s.submit_time DESC, s.id DESC
   `).all(req.user.id);
   res.json(rows);
+});
+
+// 赛后选手自助导出本人提交报告 PDF（赛前/赛中禁止访问，防止提前泄露判题理由）
+router.get('/report/mine.pdf', requireUser, async (req, res) => {
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+  if (!contest) return res.status(404).json({ error: '比赛不存在' });
+  if (contestStatus(contest) !== 'ended') {
+    return res.status(403).json({ error: '比赛结束后才可下载判题报告' });
+  }
+  try {
+    const buf = await buildUserReportBuffer(req.user.id);
+    const safeName = String(req.user.username || req.user.id).replace(/[\\/:*?"<>|\r\n]/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`提交报告-${safeName}.pdf`)}`);
+    res.send(buf);
+  } catch (err) {
+    res.status(500).json({ error: String((err && err.message) || err) });
+  }
 });
 
 // 提交：选填题提交文本；大题提交图片（multipart）
@@ -98,6 +121,7 @@ router.post('/submissions', requireUser, submissionUpload.single('image'), (req,
   const io = req.app.get('io');
   io.to(`contest:${contest.id}`).emit('submitted', { id: sub.id, user_id: sub.user_id, problem_id: sub.problem_id });
   io.to('admin').emit('submission-new', { ...sub, username: req.user.username || '' });
+  broadcastScoreboard(contest.id, io);
 
   // 异步 AI 判题
   judgeSubmission(sub.id)
@@ -107,7 +131,7 @@ router.post('/submissions', requireUser, submissionUpload.single('image'), (req,
         id: updated.id, user_id: updated.user_id, problem_id: updated.problem_id, verdict: updated.verdict
       });
       io.to('admin').emit('submission-updated', { ...updated, username: req.user.username || '' });
-      io.to(`contest:${contest.id}`).emit('scoreboard', computeScoreboard(contest.id));
+      broadcastScoreboard(contest.id, io);
     })
     .catch(err => console.error('[judge] 判题失败：', err && err.message));
 

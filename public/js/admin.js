@@ -4,9 +4,12 @@ const A = {
   contests: [],
   problems: [],
   users: [],
+  scoreboard: null,
+  publicUrl: null,
   socket: null,
   tab: 'contests',
-  genList: []
+  genList: [],
+  tabsBound: false
 };
 
 /* ================= 登录态 ================= */
@@ -73,11 +76,71 @@ function enterDashboard() {
   document.getElementById('dashboard').classList.remove('hidden');
   bindTabs();
   connectSocket();
+  loadTunnel();
   // 恢复上次的标签页（默认比赛管理）
   const saved = localStorage.getItem('acmath_admin_tab');
   activateTab(ADMIN_TABS.includes(saved) ? saved : 'contests');
   renderAll();
 }
+
+/* ================= cpolar 公网地址 ================= */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+}
+
+async function loadTunnel(manual) {
+  const statusEl = document.getElementById('t-status');
+  const urlEl = document.getElementById('t-url');
+  const metaEl = document.getElementById('t-meta');
+  const copyBtn = document.getElementById('t-copy');
+  if (!statusEl) return;
+  try {
+    const data = await API.aget('/api/admin/tunnel');
+    if (data.running && data.publicUrl) {
+      A.publicUrl = data.publicUrl;
+      statusEl.className = 'tunnel-status online';
+      statusEl.innerHTML = '<span class="dot"></span>公网已连通';
+      urlEl.href = data.publicUrl;
+      urlEl.textContent = data.publicUrl;
+      urlEl.classList.remove('hidden');
+      copyBtn.classList.remove('hidden');
+      metaEl.textContent = `本机：${data.localUrl}`;
+      if (manual) toast('已获取最新公网地址');
+    } else {
+      A.publicUrl = null;
+      statusEl.className = 'tunnel-status offline';
+      statusEl.innerHTML = '<span class="dot"></span>未检测到 cpolar 公网隧道';
+      urlEl.classList.add('hidden');
+      copyBtn.classList.add('hidden');
+      metaEl.textContent = `本机：${data.localUrl}（启动 cpolar 后点刷新）`;
+      if (manual) toast('未检测到运行中的 cpolar 隧道', false);
+    }
+  } catch (err) {
+    if (err && err.status === 401) { handleErr(err); return; }
+    A.publicUrl = null;
+    statusEl.className = 'tunnel-status offline';
+    statusEl.innerHTML = '<span class="dot"></span>公网地址检测失败';
+    urlEl.classList.add('hidden');
+    copyBtn.classList.add('hidden');
+    if (manual) handleErr(err, '读取公网地址失败');
+  }
+}
+
+document.getElementById('t-copy').addEventListener('click', async () => {
+  if (!A.publicUrl) return;
+  await copyText(A.publicUrl);
+  toast('已复制公网地址');
+});
+document.getElementById('t-refresh').addEventListener('click', () => loadTunnel(true));
 
 /* ================= 通用 ================= */
 function currentContestId() {
@@ -98,7 +161,7 @@ async function loadContests(silent) {
 }
 
 /* ================= 刷新后恢复上次所在标签页与所选比赛 ================= */
-const ADMIN_TABS = ['contests', 'problems', 'users', 'judge', 'exceptions', 'export'];
+const ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions', 'export'];
 function activateTab(tab) {
   A.tab = tab;
   localStorage.setItem('acmath_admin_tab', tab);
@@ -109,6 +172,8 @@ function activateTab(tab) {
 }
 
 function bindTabs() {
+  if (A.tabsBound) return;
+  A.tabsBound = true;
   document.querySelectorAll('.tabs button').forEach(btn => {
     btn.addEventListener('click', () => {
       activateTab(btn.dataset.tab);
@@ -121,6 +186,7 @@ async function renderAll() {
   await renderContests();
   await renderProblems();
   await renderUsers();
+  await renderBoard();
   await renderJudge();
   await renderExceptions();
   await renderExport();
@@ -130,6 +196,7 @@ function renderTab() {
   if (A.tab === 'contests') renderContests();
   if (A.tab === 'problems') renderProblems();
   if (A.tab === 'users') renderUsers();
+  if (A.tab === 'board') renderBoard();
   if (A.tab === 'judge') renderJudge();
   if (A.tab === 'exceptions') renderExceptions();
   if (A.tab === 'export') renderExport();
@@ -423,6 +490,147 @@ document.getElementById('g-download').addEventListener('click', () => {
   URL.revokeObjectURL(a.href);
 });
 
+/* ================= 实时榜单 ================= */
+async function renderBoard() {
+  const el = document.getElementById('admin-board');
+  const cid = currentContestId();
+  if (!cid) {
+    A.scoreboard = null;
+    el.innerHTML = '<div class="empty-tip">请先选择比赛</div>';
+    return;
+  }
+  try {
+    A.scoreboard = await API.aget('/api/admin/scoreboard?contest_id=' + cid);
+    renderAdminBoardView();
+  } catch (err) { handleErr(err); }
+}
+
+function renderAdminBoardView() {
+  const el = document.getElementById('admin-board');
+  const sb = A.scoreboard;
+  if (!el) return;
+  if (!sb || !sb.rows.length) {
+    el.innerHTML = '<div class="empty-tip">暂无选手数据（选手设置用户名后出现在榜单）。</div>';
+    return;
+  }
+  const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
+  const cStatus = (sb.contest && sb.contest.status) || 'running';
+  const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
+    : cStatus === 'upcoming' ? '未开始'
+    : '已结束 · 终榜';
+  const totalAc = sb.problems.reduce((s, p) => s + (p.acCount || 0), 0);
+  const totalSub = sb.problems.reduce((s, p) => s + (p.subCount || 0), 0);
+  const userCount = sb.rows.length;
+
+  const toolbar = `
+    <div class="board-head">
+      <div class="board-stats">
+        <span class="board-live ${esc(cStatus)}"><span class="dot"></span>${statusText}</span>
+        <span class="board-stat">选手 <b>${userCount}</b></span>
+        <span class="board-stat">通过 <b>${totalAc}</b></span>
+        <span class="board-stat">提交 <b>${totalSub}</b></span>
+      </div>
+      <div class="board-legend">
+        <span class="leg"><i class="sw fb">★</i>一血</span>
+        <span class="leg"><i class="sw ac">+</i>通过</span>
+        <span class="leg"><i class="sw wa">-</i>未通过</span>
+        <span class="leg"><i class="sw pend">…</i>判题中</span>
+        <button class="btn ghost sm" id="ab-refresh">刷新</button>
+      </div>
+    </div>`;
+
+  const probHeaders = sb.problems.map(p => {
+    const ac = p.acCount || 0;
+    const sub = p.subCount || 0;
+    const pct = userCount > 0 ? Math.min(100, Math.round((ac / userCount) * 100)) : 0;
+    const tip = `${p.letter}. ${p.title || '题目'}（${typeName[p.type] || p.type}）· 通过 ${ac} 人 / 提交 ${sub} 次（点击前往判题筛选）`;
+    return `
+      <th class="prob-h clickable" data-pid="${p.id}" title="${esc(tip)}">
+        <div class="prob-letter">${esc(p.letter)}</div>
+        <div class="prob-stat">${ac}/${sub}</div>
+        <div class="prob-bar"><i style="width:${pct}%"></i></div>
+      </th>`;
+  }).join('');
+
+  const head = `
+    <thead>
+      <tr>
+        <th class="col-rank">排名</th>
+        <th class="name">选手</th>
+        <th class="col-solved">解题</th>
+        <th class="col-penalty">罚时</th>
+        ${probHeaders}
+      </tr>
+    </thead>`;
+
+  const rows = sb.rows.map(r => {
+    const cells = sb.problems.map(p => {
+      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0 };
+      let inner;
+      if (d.solved) {
+        const isFb = sb.firstBlood && sb.firstBlood[p.id] === r.userId;
+        const cls = isFb ? 'b-tile fb' : 'b-tile ac';
+        const plus = d.wrongs > 0 ? `+${d.wrongs}` : '+';
+        const showTime = d.wrongs > 0 ? (d.rawTime || d.time) : d.time;
+        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}`;
+        inner = `<span class="${cls}" title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
+      } else if (d.pending > 0) {
+        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}`;
+        inner = d.wrongs > 0
+          ? `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
+          : `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">…</span></span>`;
+      } else if (d.wrongs > 0) {
+        const tip = `未通过（错误 ${d.wrongs} 次）`;
+        inner = `<span class="b-tile wa" title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
+      } else {
+        inner = `<span class="b-none" title="未提交">·</span>`;
+      }
+      return `<td class="cell">${inner}</td>`;
+    }).join('');
+
+    const rankHtml = r.solved > 0 && r.rank <= 3
+      ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
+      : String(r.rank);
+    return `
+      <tr>
+        <td class="rank">${rankHtml}</td>
+        <td class="name" title="${esc(r.username)}"><span class="name-wrap"><span class="name-text">${esc(r.username)}</span></span></td>
+        <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
+        <td class="penalty">${Math.floor(r.penalty)}</td>
+        ${cells}
+      </tr>`;
+  }).join('');
+
+  const foot = sb.problems.length ? `
+    <tfoot>
+      <tr>
+        <td class="foot-label" colspan="2">汇总统计</td>
+        <td><span class="foot-ac">${totalAc}</span></td>
+        <td class="foot-sep">${totalSub} 次</td>
+        ${sb.problems.map(p => {
+          const ac = p.acCount || 0;
+          const sub = p.subCount || 0;
+          const rate = sub > 0 ? Math.round((ac / sub) * 100) : 0;
+          return `<td><div class="foot-ac">${ac}/${sub}</div><div class="foot-rate">${sub > 0 ? `${rate}%` : '—'}</div></td>`;
+        }).join('')}
+      </tr>
+    </tfoot>` : '';
+
+  el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
+  const refreshBtn = el.querySelector('#ab-refresh');
+  if (refreshBtn) refreshBtn.addEventListener('click', renderBoard);
+  el.querySelectorAll('th.prob-h.clickable').forEach(th => {
+    th.addEventListener('click', async () => {
+      const pid = th.dataset.pid;
+      await refreshJudgeProblems();
+      document.getElementById('j-problem').value = pid;
+      document.getElementById('j-verdict').value = '';
+      activateTab('judge');
+      renderJudge();
+    });
+  });
+}
+
 /* ================= 判题中心 ================= */
 async function refreshJudgeProblems() {
   const cid = currentContestId();
@@ -559,6 +767,42 @@ document.getElementById('x-download').addEventListener('click', () => {
   window.open(`/api/admin/export/${uid}/report.pdf?token=${encodeURIComponent(API.adminToken() || '')}`, '_blank');
 });
 
+document.getElementById('x-download-all').addEventListener('click', async () => {
+  const cid = currentContestId();
+  if (!cid) { toast('请先选择比赛', false); return; }
+  const btn = document.getElementById('x-download-all');
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '正在打包导出…';
+  try {
+    const res = await fetch(`/api/admin/export/contest/${cid}/reports.zip`, {
+      headers: { Authorization: 'Bearer ' + (API.adminToken() || '') }
+    });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch { /* 非 JSON */ }
+      const err = new Error((data && data.error) || `导出失败（${res.status}）`);
+      err.status = res.status;
+      throw err;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const fname = m ? decodeURIComponent(m[1]) : `比赛${cid}-全部提交报告.zip`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('批量导出成功');
+  } catch (err) {
+    handleErr(err, '批量导出失败');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+});
+
 /* ================= 实时更新 ================= */
 function connectSocket() {
   if (A.socket) return;
@@ -573,6 +817,12 @@ function connectSocket() {
   });
   socket.on('submission-deleted', () => {
     if (A.tab === 'judge' || A.tab === 'exceptions') renderTab();
+  });
+  socket.on('scoreboard', sb => {
+    if (!sb || !sb.contest) return;
+    if (String(sb.contest.id) !== String(currentContestId())) return;
+    A.scoreboard = sb;
+    renderAdminBoardView();
   });
 }
 

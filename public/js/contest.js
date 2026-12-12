@@ -36,6 +36,12 @@ function sessionFail(err) {
     API.clearToken();
     location.href = 'index.html';
   });
+  const dlReportBtn = document.getElementById('dl-my-report');
+  if (dlReportBtn) {
+    dlReportBtn.addEventListener('click', () => {
+      window.open(tokenUrl('/api/report/mine.pdf'), '_blank');
+    });
+  }
 
   try {
     await loadContest();
@@ -159,7 +165,7 @@ function renderBanner() {
   const map = {
     upcoming: `比赛尚未开始，开始后可浏览题目并提交。`,
     running: `比赛进行中，倒计时结束前可提交。`,
-    ended: `比赛已结束，可以查看题目与提交记录，无法继续提交。`
+    ended: `比赛已结束，可以查看题目、提交记录与判题评语，无法继续提交。`
   };
   el.innerHTML = `<div class="banner ${st}">${map[st]}</div>`;
 }
@@ -209,7 +215,11 @@ function tick() {
     el.textContent = '00:00:00';
     label.textContent = '已结束';
   }
+  const prevStatus = lastBannerStatus;
   if (st !== lastBannerStatus) renderBanner();
+  if (st === 'ended' && prevStatus && prevStatus !== 'ended') {
+    setTimeout(() => refreshMine().then(renderRecords).catch(() => {}), 300);
+  }
   if (st !== 'upcoming' && !state.problemsLoaded) reloadOnStart();
 }
 
@@ -361,11 +371,20 @@ function openProblem(pid) {
   });
 }
 
-/* ================= 提交记录（不显示判题理由） ================= */
+/* ================= 提交记录（赛时隐藏判题理由；赛后自动解锁评语与个人 PDF 报告） ================= */
 function renderRecords() {
   const body = document.getElementById('records-body');
+  const ended = !!(state.contest && statusOf(state.contest) === 'ended');
+  const endedBar = document.getElementById('records-ended-bar');
+  if (endedBar) endedBar.classList.toggle('hidden', !ended);
+  const headRow = document.getElementById('records-head-row');
+  if (headRow) {
+    headRow.innerHTML = ended
+      ? '<th>提交时间</th><th>题目</th><th>结果</th><th>提交内容</th><th>判题评语</th>'
+      : '<th>提交时间</th><th>题目</th><th>结果</th><th>提交内容</th>';
+  }
   if (!state.mine.length) {
-    body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted)">暂无提交</td></tr>';
+    body.innerHTML = `<tr><td colspan="${ended ? 5 : 4}" style="text-align:center;color:var(--muted)">暂无提交</td></tr>`;
     return;
   }
   body.innerHTML = state.mine.map(s => `
@@ -376,6 +395,7 @@ function renderRecords() {
       <td>${s.answer_image
         ? `<a href="${tokenUrl(`/api/files/submissions/${encodeURIComponent(s.answer_image)}`)}" target="_blank">查看图片</a>`
         : `<span style="color:var(--muted)">${esc(s.answer_text || '')}</span>`}</td>
+      ${ended ? `<td class="reason-cell">${s.judge_reason ? esc(s.judge_reason) : '<span style="color:var(--muted)">—</span>'}</td>` : ''}
     </tr>`).join('');
 }
 

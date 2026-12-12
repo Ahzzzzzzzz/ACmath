@@ -595,3 +595,67 @@ th { color: var(--muted); font-weight: 600; font-size: 13px; background: #f8fafc
 
 .admin-login { max-width: 380px; margin: 80px auto; }
 .footer-note { text-align: center; color: var(--muted); font-size: 12px; margin: 24px 0; }
+
+/* ---------- cpolar 公网地址状态栏（管理后台） ---------- */
+.tunnel-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #f8fbff;
+  border: 1px solid #dbeafe;
+  font-size: 13px;
+}
+.tunnel-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.tunnel-status .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tunnel-status.online { background: var(--ac-bg); color: var(--ac); }
+.tunnel-status.online .dot { animation: boardPulse 1.8s ease-in-out infinite; }
+.tunnel-status.offline { background: #eef2f7; color: #64748b; }
+.tunnel-url {
+  font-family: Consolas, "Courier New", monospace;
+  font-weight: 700;
+  color: var(--brand);
+  word-break: break-all;
+}
+.tunnel-url:hover { text-decoration: underline; }
+.tunnel-meta { font-size: 12px; color: var(--muted); }
+.tunnel-ops { margin-left: auto; display: inline-flex; gap: 6px; flex-wrap: wrap; }
+
+/* ---------- 赛后评语与个人报告栏（选手端） ---------- */
+.records-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+}
+.records-tip { font-size: 13px; color: #0c4a6e; font-weight: 600; }
+.reason-cell {
+  white-space: normal;
+  min-width: 220px;
+  max-width: 380px;
+  font-size: 13px;
+  color: #334155;
+  line-height: 1.5;
+}

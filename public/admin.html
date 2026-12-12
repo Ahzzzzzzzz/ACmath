@@ -36,12 +36,22 @@
           </div>
           <div><button class="btn ghost" id="refresh-contests">刷新</button></div>
         </div>
+        <div class="tunnel-bar" id="tunnel-bar">
+          <span class="tunnel-status offline" id="t-status"><span class="dot"></span>检测 cpolar 公网地址中…</span>
+          <a class="tunnel-url hidden" id="t-url" href="#" target="_blank" rel="noopener"></a>
+          <span class="tunnel-meta" id="t-meta"></span>
+          <span class="tunnel-ops">
+            <button class="btn ghost sm hidden" id="t-copy">复制公网地址</button>
+            <button class="btn ghost sm" id="t-refresh">刷新地址</button>
+          </span>
+        </div>
       </div>
 
       <nav class="tabs">
         <button data-tab="contests" class="active">比赛管理</button>
         <button data-tab="problems">题目管理</button>
         <button data-tab="users">选手管理</button>
+        <button data-tab="board">实时榜单</button>
         <button data-tab="judge">判题中心</button>
         <button data-tab="exceptions">异常处理</button>
         <button data-tab="export">导出报告</button>
@@ -131,6 +141,13 @@
         </div>
       </section>
 
+      <!-- 实时榜单 -->
+      <section id="tab-board" class="hidden">
+        <div class="card board-wrap" id="admin-board">
+          <div class="empty-tip">加载中…</div>
+        </div>
+      </section>
+
       <!-- 判题中心 -->
       <section id="tab-judge" class="hidden">
         <div class="card">
@@ -177,7 +194,8 @@
           </p>
           <div class="form-row">
             <div class="grow-2"><label>选择选手</label><select id="x-user"></select></div>
-            <div><button class="btn" id="x-download">导出 PDF</button></div>
+            <div><button class="btn" id="x-download">导出单人 PDF</button></div>
+            <div><button class="btn green" id="x-download-all">一键批量导出 ZIP</button></div>
           </div>
         </div>
       </section>

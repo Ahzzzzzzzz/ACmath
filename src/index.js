@@ -77,3 +77,33 @@ server.listen(config.port, () => {
     }
   }
 });
+
+// 优雅停机：关闭实时连接与 HTTP 服务，并刷盘关闭 SQLite WAL
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[ACmath] 收到 ${signal}，正在优雅关闭服务…`);
+  const finish = (code = 0) => {
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* 忽略 */ }
+    try { db.close(); } catch { /* 忽略 */ }
+    console.log('[ACmath] 服务已安全关闭');
+    process.exit(code);
+  };
+  const forceTimer = setTimeout(() => finish(0), 5000);
+  forceTimer.unref();
+  try {
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    io.close(() => {
+      if (server.listening) server.close(() => finish(0));
+      else finish(0);
+    });
+  } catch (err) {
+    console.error('[ACmath] 关闭异常：', err && err.message);
+    finish(1);
+  }
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGBREAK', () => shutdown('SIGBREAK'));

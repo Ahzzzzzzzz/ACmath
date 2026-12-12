@@ -3,13 +3,15 @@ const express = require('express');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
 const { requireAdmin } = require('../auth');
-const { computeScoreboard, contestStatus } = require('../scoreboard');
+const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
-const { buildUserReport } = require('../pdf');
+const { buildUserReport, buildUserReportBuffer } = require('../pdf');
+const { createZip } = require('../zip');
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -32,9 +34,113 @@ function randomPassword(len) {
   return out;
 }
 
-function broadcastScoreboard(contestId, io) {
-  io.to(`contest:${contestId}`).emit('scoreboard', computeScoreboard(contestId));
+// 自动读取本机 cpolar 隧道状态与公网访问地址（默认检测 http://127.0.0.1:4040）
+async function detectCpolarTunnels() {
+  const base = (process.env.CPOLAR_INSPECT_URL || 'http://127.0.0.1:4040').replace(/\/$/, '');
+  const tunnels = [];
+  const addTunnel = (publicUrl, localAddr) => {
+    if (!publicUrl || typeof publicUrl !== 'string') return;
+    if (!/^https?:\/\//i.test(publicUrl)) return;
+    if (tunnels.some(t => t.publicUrl === publicUrl)) return;
+    tunnels.push({ publicUrl, localAddr: String(localAddr || '') });
+  };
+
+  let reachable = false;
+  // 1. 优先尝试 JSON 接口 /api/tunnels（兼容返回 JSON 的 cpolar/ngrok 版本）
+  try {
+    const r = await fetch(`${base}/api/tunnels`, { signal: AbortSignal.timeout(2000) });
+    if (r.ok) {
+      reachable = true;
+      const text = await r.text();
+      if (text.trim()) {
+        const json = JSON.parse(text);
+        for (const t of (json.tunnels || [])) {
+          addTunnel(t.public_url || t.PublicUrl, (t.config && t.config.addr) || t.LocalAddr);
+        }
+      }
+    }
+  } catch { /* 忽略，继续尝试页面解析 */ }
+
+  // 2. 解析 cpolar Web 状态页（http://127.0.0.1:4040/）中的 window.data.UiState.Tunnels
+  if (!tunnels.length) {
+    try {
+      const r = await fetch(`${base}/`, { signal: AbortSignal.timeout(2000) });
+      if (r.ok) {
+        reachable = true;
+        const html = await r.text();
+        const m = html.match(/window\.data\s*=\s*JSON\.parse\(/);
+        if (m) {
+          const start = m.index + m[0].length;
+          if (html[start] === '"') {
+            let end = start + 1;
+            while (end < html.length) {
+              if (html[end] === '\\') { end += 2; continue; }
+              if (html[end] === '"') break;
+              end++;
+            }
+            if (end < html.length) {
+              const data = JSON.parse(JSON.parse(html.slice(start, end + 1)));
+              const list = (data && data.UiState && data.UiState.Tunnels) || [];
+              for (const t of list) addTunnel(t.PublicUrl || t.public_url, t.LocalAddr || t.local_addr);
+            }
+          }
+        }
+        // 兜底：若页面格式变化，直接提取 cpolar 公网地址
+        if (!tunnels.length) {
+          const matches = html.match(/https?:\/\/[a-zA-Z0-9.-]+\.cpolar\.[a-z]+/gi) || [];
+          for (const u of matches) addTunnel(u, '');
+        }
+      }
+    } catch { /* cpolar 未启动或不可达 */ }
+  }
+
+  const portRe = new RegExp(`:${config.port}(?:\\b|/)`);
+  const matched = tunnels.filter(t => portRe.test(t.localAddr));
+  const active = matched.length ? matched : tunnels;
+  const httpsUrl = (active.find(t => t.publicUrl.startsWith('https://')) || {}).publicUrl || null;
+  const httpUrl = (active.find(t => t.publicUrl.startsWith('http://')) || {}).publicUrl || null;
+
+  const lanUrls = [];
+  const seen = new Set();
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family === 'IPv4' && !ni.internal && !seen.has(ni.address)) {
+        seen.add(ni.address);
+        lanUrls.push(`http://${ni.address}:${config.port}`);
+      }
+    }
+  }
+
+  return {
+    running: reachable && active.length > 0,
+    reachable,
+    inspectUrl: base,
+    publicUrl: httpsUrl || httpUrl,
+    httpsUrl,
+    httpUrl,
+    urls: active.map(t => t.publicUrl),
+    localUrl: `http://localhost:${config.port}`,
+    lanUrls
+  };
 }
+
+/* ============ 公网地址与实时榜单 ============ */
+
+router.get('/tunnel', async (req, res) => {
+  try {
+    res.json(await detectCpolarTunnels());
+  } catch (err) {
+    res.status(500).json({ error: String((err && err.message) || err) });
+  }
+});
+
+router.get('/scoreboard', (req, res) => {
+  const cid = parseInt(req.query.contest_id, 10);
+  if (!cid) return res.status(400).json({ error: '请选择比赛' });
+  const sb = computeScoreboard(cid);
+  if (!sb) return res.status(404).json({ error: '比赛不存在' });
+  res.json(sb);
+});
 
 /* ============ 比赛管理 ============ */
 
@@ -88,15 +194,16 @@ router.get('/problems', (req, res) => {
 });
 
 router.post('/problems', statementUpload.single('statement_image'), (req, res) => {
+  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
   const cid = parseInt(req.body && req.body.contest_id, 10);
   const type = req.body && req.body.type;
-  if (!cid || !['choice', 'blank', 'proof'].includes(type)) return res.status(400).json({ error: '参数错误' });
+  if (!cid || !['choice', 'blank', 'proof'].includes(type)) { dropFile(); return res.status(400).json({ error: '参数错误' }); }
   const contest = db.prepare('SELECT id FROM contests WHERE id = ?').get(cid);
-  if (!contest) return res.status(404).json({ error: '比赛不存在' });
+  if (!contest) { dropFile(); return res.status(404).json({ error: '比赛不存在' }); }
   const used = new Set(db.prepare('SELECT letter FROM problems WHERE contest_id = ?').all(cid).map(r => r.letter));
   let letter = 'A';
   while (used.has(letter)) letter = String.fromCharCode(letter.charCodeAt(0) + 1);
-  if (letter.charCodeAt(0) > 90) return res.status(400).json({ error: '题目数量超过 26 道' });
+  if (letter.charCodeAt(0) > 90) { dropFile(); return res.status(400).json({ error: '题目数量超过 26 道' }); }
   const info = db.prepare(`
     INSERT INTO problems (contest_id, letter, title, type, statement_image, answer_text, rubric, sort_order)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -109,14 +216,16 @@ router.post('/problems', statementUpload.single('statement_image'), (req, res) =
     String((req.body && req.body.rubric) || '').trim() || null,
     parseInt(req.body && req.body.sort_order, 10) || 0
   );
+  broadcastScoreboard(cid, req.app.get('io'));
   res.json({ id: Number(info.lastInsertRowid), letter });
 });
 
 router.put('/problems/:id', statementUpload.single('statement_image'), (req, res) => {
+  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
   const p = db.prepare('SELECT * FROM problems WHERE id = ?').get(parseInt(req.params.id, 10));
-  if (!p) return res.status(404).json({ error: '题目不存在' });
+  if (!p) { dropFile(); return res.status(404).json({ error: '题目不存在' }); }
   const type = req.body && req.body.type ? req.body.type : p.type;
-  if (!['choice', 'blank', 'proof'].includes(type)) return res.status(400).json({ error: '题目类型错误' });
+  if (!['choice', 'blank', 'proof'].includes(type)) { dropFile(); return res.status(400).json({ error: '题目类型错误' }); }
   const fields = {
     title: req.body && req.body.title != null ? String(req.body.title).trim() : p.title,
     type,
@@ -129,14 +238,19 @@ router.put('/problems/:id', statementUpload.single('statement_image'), (req, res
     db.prepare('UPDATE problems SET statement_image = ? WHERE id = ?').run(path.basename(req.file.path), p.id);
     if (p.statement_image) fs.rm(path.join(config.statementDir, p.statement_image), { force: true }, () => {});
   }
+  broadcastScoreboard(p.contest_id, req.app.get('io'));
   res.json({ ok: true });
 });
 
 router.delete('/problems/:id', (req, res) => {
   const p = db.prepare('SELECT * FROM problems WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!p) return res.status(404).json({ error: '题目不存在' });
+  const subImgs = db.prepare('SELECT answer_image FROM submissions WHERE problem_id = ?').all(p.id)
+    .map(s => s.answer_image).filter(Boolean);
   db.prepare('DELETE FROM problems WHERE id = ?').run(p.id);
   if (p.statement_image) fs.rm(path.join(config.statementDir, p.statement_image), { force: true }, () => {});
+  for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
+  broadcastScoreboard(p.contest_id, req.app.get('io'));
   res.json({ ok: true });
 });
 
@@ -175,7 +289,13 @@ router.post('/users/generate', (req, res) => {
 });
 
 router.delete('/users/:id', (req, res) => {
-  db.prepare('DELETE FROM users WHERE id = ?').run(parseInt(req.params.id, 10));
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(parseInt(req.params.id, 10));
+  if (!u) return res.status(404).json({ error: '选手不存在' });
+  const subImgs = db.prepare('SELECT answer_image FROM submissions WHERE user_id = ?').all(u.id)
+    .map(s => s.answer_image).filter(Boolean);
+  db.prepare('DELETE FROM users WHERE id = ?').run(u.id);
+  for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
+  broadcastScoreboard(u.contest_id, req.app.get('io'));
   res.json({ ok: true });
 });
 
@@ -229,6 +349,7 @@ router.post('/submissions/:id/rejudge', (req, res) => {
   db.prepare(`UPDATE submissions SET verdict = 'pending', judge_reason = NULL, judged_time = NULL, judged_by = 'ai' WHERE id = ?`).run(sub.id);
   const io = req.app.get('io');
   io.to('admin').emit('submission-updated', db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id));
+  broadcastScoreboard(sub.contest_id, io);
   judgeSubmission(sub.id)
     .then(updated => {
       if (!updated) return;
@@ -261,6 +382,7 @@ router.post('/submissions/rejudge-error', (req, res) => {
       })
       .catch(() => {});
   }
+  if (rows.length) broadcastScoreboard(cid, io);
   res.json({ count: rows.length });
 });
 
@@ -287,6 +409,38 @@ router.get('/export/:userId/report.pdf', async (req, res) => {
     res.download(file, `提交报告-${user && user.username ? user.username : uid}.pdf`, () => {
       fs.rm(file, { force: true }, () => {});
     });
+  } catch (err) {
+    res.status(500).json({ error: String((err && err.message) || err) });
+  }
+});
+
+// 一键批量导出整场比赛所有参赛选手 PDF 报告（打包为 ZIP）
+router.get('/export/contest/:contestId/reports.zip', async (req, res) => {
+  const cid = parseInt(req.params.contestId, 10);
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!contest) return res.status(404).json({ error: '比赛不存在' });
+  const users = db.prepare(`
+    SELECT id, username FROM users
+    WHERE contest_id = ? AND (username IS NOT NULL OR EXISTS (SELECT 1 FROM submissions s WHERE s.user_id = users.id))
+    ORDER BY id
+  `).all(cid);
+  if (!users.length) return res.status(400).json({ error: '该比赛暂无可导出的选手记录' });
+  try {
+    const usedNames = new Set();
+    const entries = [];
+    for (const u of users) {
+      const pdfBuf = await buildUserReportBuffer(u.id);
+      let base = String(u.username || `选手${u.id}`).replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 60) || `选手${u.id}`;
+      let name = `提交报告-${base}.pdf`;
+      if (usedNames.has(name.toLowerCase())) name = `提交报告-${base}-${u.id}.pdf`;
+      usedNames.add(name.toLowerCase());
+      entries.push({ name, data: pdfBuf });
+    }
+    const zipBuf = createZip(entries);
+    const safeContest = String(contest.name || `比赛${cid}`).replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 60) || `比赛${cid}`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`${safeContest}-全部提交报告.zip`)}`);
+    res.send(zipBuf);
   } catch (err) {
     res.status(500).json({ error: String((err && err.message) || err) });
   }

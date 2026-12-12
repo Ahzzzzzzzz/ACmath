@@ -4,11 +4,17 @@ const state = {
   contest: null,
   me: null,
   problems: [],
+  problemsLoaded: false,
   mine: [],            // 我的提交（含 verdict）
   scoreboard: null,
   tab: 'problems',
   socket: null
 };
+
+let offsetMs = 0; // clientNow - serverNow
+let lastBannerStatus = null;
+let reloadingStart = false;
+let askingUsername = null;
 
 /* ================= 会话失效处理：被踢下线时带提示回登录页 ================= */
 function sessionFail(err) {
@@ -39,6 +45,10 @@ function sessionFail(err) {
     toast(err.message, false);
     return;
   }
+  if (!state.me.username) {
+    const ok = await ensureUsername();
+    if (!ok) return;
+  }
   connectSocket();
   bindTabs();
   activateTab(storedTab('problems'));
@@ -54,9 +64,64 @@ async function loadContest() {
   state.contest = data.contest;
   state.me = data.me;
   state.problems = data.problems;
+  state.problemsLoaded = data.contest.status !== 'upcoming';
+  if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
   document.getElementById('contest-name').textContent = state.contest.name;
   document.getElementById('who').textContent = state.me.username ? `选手：${state.me.username}` : '';
   renderBanner();
+}
+
+/* ================= 强制设置用户名（防止跳过/清除用户名后成为隐形选手） ================= */
+function ensureUsername() {
+  if (state.me && state.me.username) return Promise.resolve(true);
+  if (askingUsername) return askingUsername;
+  askingUsername = new Promise(resolve => {
+    const mask = openModal(`
+      <h2>设置用户名</h2>
+      <p style="color:var(--muted);font-size:13px">首次登录请先设置用户名后参赛（不超过 20 个字符，不与其他选手重复，设置后不可修改）。</p>
+      <label>用户名</label>
+      <input type="text" id="uname" placeholder="例如：ZhangSan" maxlength="20" autocomplete="off">
+      <div class="actions">
+        <button class="btn ghost" id="u-logout">退出登录</button>
+        <button class="btn" id="ok">确定</button>
+      </div>
+    `, { closable: false });
+    const input = mask.querySelector('#uname');
+    const ok = mask.querySelector('#ok');
+    mask.querySelector('#u-logout').addEventListener('click', () => {
+      askingUsername = null;
+      API.clearToken();
+      closeModal();
+      location.href = 'index.html';
+      resolve(false);
+    });
+    const submit = async () => {
+      ok.disabled = true;
+      try {
+        const res = await API.post('/api/username', { username: input.value });
+        state.me.username = res.username;
+        document.getElementById('who').textContent = `选手：${state.me.username}`;
+        toast('用户名设置成功');
+        askingUsername = null;
+        closeModal();
+        resolve(true);
+      } catch (err) {
+        if (err && err.status === 401) {
+          askingUsername = null;
+          sessionFail(err);
+          resolve(false);
+          return;
+        }
+        toast((err && err.message) || '设置失败', false);
+        ok.disabled = false;
+        input.focus();
+      }
+    };
+    ok.addEventListener('click', submit);
+    input.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) submit(); });
+    setTimeout(() => input.focus(), 50);
+  });
+  return askingUsername;
 }
 
 /* ================= 刷新后恢复上次所在标签页 ================= */
@@ -80,7 +145,7 @@ function bindTabs() {
   });
 }
 
-function statusOf(c) { return statusOfAt(c, Date.now()); }
+function statusOf(c) { return statusOfAt(c, Date.now() - offsetMs); }
 function statusOfAt(c, now) {
   if (now < c.start_time) return 'upcoming';
   if (now <= c.end_time) return 'running';
@@ -90,6 +155,7 @@ function statusOfAt(c, now) {
 function renderBanner() {
   const el = document.getElementById('banner');
   const st = statusOf(state.contest);
+  lastBannerStatus = st;
   const map = {
     upcoming: `比赛尚未开始，开始后可浏览题目并提交。`,
     running: `比赛进行中，倒计时结束前可提交。`,
@@ -99,29 +165,52 @@ function renderBanner() {
 }
 
 /* ================= 倒计时（客户端按服务器时间校准） ================= */
-let offsetMs = 0; // clientNow - serverNow
 function startClock() {
-  offsetMs = Date.now() - state.contest.server_time;
   tick();
   setInterval(tick, 500);
 }
+async function reloadOnStart() {
+  if (reloadingStart) return;
+  reloadingStart = true;
+  renderProblems();
+  try {
+    await loadContest();
+    if (!state.me.username) {
+      reloadingStart = false;
+      const ok = await ensureUsername();
+      if (!ok) return;
+    }
+    renderProblems();
+    if (state.problemsLoaded) {
+      loadScoreboard();
+      if (state.contest.status === 'running') toast('比赛已开始，题目已加载');
+    }
+    reloadingStart = false;
+  } catch (err) {
+    if (err && err.status === 401) { sessionFail(err); return; }
+    toast('自动加载题目失败，正在重试…', false);
+    setTimeout(() => { reloadingStart = false; }, 2000);
+  }
+}
 function tick() {
   const c = state.contest;
+  if (!c) return;
   const serverNow = Date.now() - offsetMs;
   const el = document.getElementById('clock');
   const label = document.getElementById('clock-label');
-  if (serverNow < c.start_time) {
+  const st = statusOfAt(c, serverNow);
+  if (st === 'upcoming') {
     el.textContent = fmtClock(c.start_time - serverNow);
     label.textContent = '距开始';
-  } else if (serverNow <= c.end_time) {
+  } else if (st === 'running') {
     el.textContent = fmtClock(c.end_time - serverNow);
     label.textContent = '距结束';
   } else {
     el.textContent = '00:00:00';
     label.textContent = '已结束';
-    const st = statusOf(c);
-    if (document.getElementById('banner').querySelector('.banner')?.classList.contains('running')) renderBanner();
   }
+  if (st !== lastBannerStatus) renderBanner();
+  if (st !== 'upcoming' && !state.problemsLoaded) reloadOnStart();
 }
 
 /* ================= 题目列表 ================= */
@@ -147,6 +236,10 @@ function renderProblems() {
   const el = document.getElementById('problems');
   if (statusOf(state.contest) === 'upcoming') {
     el.innerHTML = '<div class="empty-tip">比赛尚未开始，题目将在开始后展示。</div>';
+    return;
+  }
+  if (!state.problemsLoaded) {
+    el.innerHTML = '<div class="empty-tip">正在加载题目…</div>';
     return;
   }
   if (!state.problems.length) {
@@ -176,6 +269,10 @@ function renderProblems() {
 
 /* ================= 题目弹窗与提交 ================= */
 function openProblem(pid) {
+  if (!state.me || !state.me.username) {
+    ensureUsername().then(ok => { if (ok) loadScoreboard(); });
+    return;
+  }
   const p = state.problems.find(x => x.id === pid);
   if (!p) return;
   const st = statusOf(state.contest);
@@ -252,6 +349,13 @@ function openProblem(pid) {
     } catch (err) {
       if (err.status === 401) { sessionFail(err); return; }
       toast(err.message, false);
+      if (err.status === 403 && err.message && err.message.includes('用户名')) {
+        state.me.username = null;
+        document.getElementById('who').textContent = '';
+        closeModal();
+        ensureUsername().then(ok => { if (ok) loadScoreboard(); });
+        return;
+      }
       btn.disabled = false;
     }
   });
@@ -293,51 +397,116 @@ function renderBoard() {
     el.innerHTML = '<div class="empty-tip">暂无选手数据（选手设置用户名后出现在榜单）。</div>';
     return;
   }
-  // CCPCOJ 风格：排名 | 用户名 | 解题数 | 罚时 | A B C D ...
+  const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
+  const cStatus = (sb.contest && sb.contest.status) || statusOf(state.contest);
+  const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
+    : cStatus === 'upcoming' ? '未开始'
+    : '已结束 · 终榜';
+  const totalAc = sb.problems.reduce((s, p) => s + (p.acCount || 0), 0);
+  const totalSub = sb.problems.reduce((s, p) => s + (p.subCount || 0), 0);
+  const userCount = sb.rows.length;
+  const openableIds = new Set(state.problems.map(p => p.id));
+
+  const toolbar = `
+    <div class="board-head">
+      <div class="board-stats">
+        <span class="board-live ${esc(cStatus)}"><span class="dot"></span>${statusText}</span>
+        <span class="board-stat">选手 <b>${userCount}</b></span>
+        <span class="board-stat">通过 <b>${totalAc}</b></span>
+        <span class="board-stat">提交 <b>${totalSub}</b></span>
+      </div>
+      <div class="board-legend">
+        <span class="leg"><i class="sw fb">★</i>一血</span>
+        <span class="leg"><i class="sw ac">+</i>通过</span>
+        <span class="leg"><i class="sw wa">-</i>未通过</span>
+        <span class="leg"><i class="sw pend">…</i>判题中</span>
+      </div>
+    </div>`;
+
+  // ICPC 现代风格：排名 | 选手 | 解题 | 罚时 | A B C D ...（含通过率进度条与汇总行）
+  const probHeaders = sb.problems.map(p => {
+    const ac = p.acCount || 0;
+    const sub = p.subCount || 0;
+    const pct = userCount > 0 ? Math.min(100, Math.round((ac / userCount) * 100)) : 0;
+    const tip = `${p.letter}. ${p.title || '题目'}（${typeName[p.type] || p.type}）· 通过 ${ac} 人 / 提交 ${sub} 次`;
+    const clickable = openableIds.has(p.id);
+    return `
+      <th class="prob-h${clickable ? ' clickable' : ''}" data-pid="${p.id}" title="${esc(tip)}">
+        <div class="prob-letter">${esc(p.letter)}</div>
+        <div class="prob-stat">${ac}/${sub}</div>
+        <div class="prob-bar"><i style="width:${pct}%"></i></div>
+      </th>`;
+  }).join('');
+
   const head = `
-    <tr>
-      <th class="rank-h">排名</th>
-      <th class="name">用户名</th>
-      <th>解题数</th>
-      <th>罚时</th>
-      ${sb.problems.map(p => `<th>${esc(p.letter)}</th>`).join('')}
-    </tr>`;
+    <thead>
+      <tr>
+        <th class="col-rank">排名</th>
+        <th class="name">选手</th>
+        <th class="col-solved">解题</th>
+        <th class="col-penalty">罚时</th>
+        ${probHeaders}
+      </tr>
+    </thead>`;
+
   const rows = sb.rows.map(r => {
     const cells = sb.problems.map(p => {
-      const d = r.per[p.id];
-      let html, cls;
+      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0 };
+      let inner;
       if (d.solved) {
-        // AC：绿色，显示首次通过用时；一血用亮绿描边（不用蓝色）
-        cls = sb.firstBlood[p.id] === r.userId ? 'cell ac fb' : 'cell ac';
-        // 有错误尝试：用时缩小，上方显示 +N（N = AC 前的错误次数）
-        html = d.wrongs > 0
-          ? `<span class="stack"><span class="plus">+${d.wrongs}</span><span class="base">${esc(d.rawTime)}</span></span>`
-          : esc(d.time);
-      } else if (d.wrongs > 0) {
-        // 错误尝试：红色，显示 -次数
-        cls = 'cell wa';
-        html = `-${d.wrongs}`;
+        const isFb = sb.firstBlood && sb.firstBlood[p.id] === r.userId;
+        const cls = isFb ? 'b-tile fb' : 'b-tile ac';
+        const plus = d.wrongs > 0 ? `+${d.wrongs}` : '+';
+        const showTime = d.wrongs > 0 ? (d.rawTime || d.time) : d.time;
+        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}`;
+        inner = `<span class="${cls}" title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
       } else if (d.pending > 0) {
-        cls = 'cell pend';
-        html = '…';
+        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}`;
+        inner = d.wrongs > 0
+          ? `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
+          : `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">…</span></span>`;
+      } else if (d.wrongs > 0) {
+        const tip = `未通过（错误 ${d.wrongs} 次）`;
+        inner = `<span class="b-tile wa" title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
       } else {
-        cls = 'cell none';
-        html = '·';
+        inner = `<span class="b-none" title="未提交">·</span>`;
       }
-      return `<td class="${cls}">${html}</td>`;
+      return `<td class="cell">${inner}</td>`;
     }).join('');
-    const isMe = r.userId === state.me.id;
-    const rankCls = r.rank === 1 ? 'rank top1' : 'rank';
+
+    const isMe = state.me && r.userId === state.me.id;
+    const rankHtml = r.solved > 0 && r.rank <= 3
+      ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
+      : String(r.rank);
     return `
       <tr class="${isMe ? 'my-row' : ''}">
-        <td class="${rankCls}">${r.rank}</td>
-        <td class="name">${esc(r.username)}${isMe ? '（我）' : ''}</td>
-        <td class="solved">${r.solved}</td>
+        <td class="rank">${rankHtml}</td>
+        <td class="name" title="${esc(r.username)}"><span class="name-wrap"><span class="name-text">${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
+        <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
       </tr>`;
   }).join('');
-  el.innerHTML = `<table class="board">${head}${rows}</table>`;
+
+  const foot = sb.problems.length ? `
+    <tfoot>
+      <tr>
+        <td class="foot-label" colspan="2">汇总统计</td>
+        <td><span class="foot-ac">${totalAc}</span></td>
+        <td class="foot-sep">${totalSub} 次</td>
+        ${sb.problems.map(p => {
+          const ac = p.acCount || 0;
+          const sub = p.subCount || 0;
+          const rate = sub > 0 ? Math.round((ac / sub) * 100) : 0;
+          return `<td><div class="foot-ac">${ac}/${sub}</div><div class="foot-rate">${sub > 0 ? `${rate}%` : '—'}</div></td>`;
+        }).join('')}
+      </tr>
+    </tfoot>` : '';
+
+  el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
+  el.querySelectorAll('th.prob-h.clickable').forEach(th => {
+    th.addEventListener('click', () => openProblem(parseInt(th.dataset.pid, 10)));
+  });
 }
 
 /* ================= 实时通信 ================= */
@@ -347,6 +516,19 @@ function connectSocket() {
   socket.on('connect', () => { /* 已连接 */ });
   socket.on('scoreboard', sb => {
     state.scoreboard = sb;
+    if (sb && sb.contest && state.contest && sb.contest.id === state.contest.id) {
+      state.contest.name = sb.contest.name;
+      state.contest.start_time = sb.contest.start_time;
+      state.contest.end_time = sb.contest.end_time;
+      if (sb.contest.server_time != null) offsetMs = Date.now() - sb.contest.server_time;
+      document.getElementById('contest-name').textContent = state.contest.name;
+      if (sb.contest.status === 'upcoming' && state.problemsLoaded) {
+        state.problems = [];
+        state.problemsLoaded = false;
+        renderProblems();
+      }
+      tick();
+    }
     renderBoard();
   });
   socket.on('judged', async () => {

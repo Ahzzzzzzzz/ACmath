@@ -2,6 +2,7 @@
 const express = require('express');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
@@ -27,7 +28,7 @@ router.get('/contest', requireUser, (req, res) => {
   const status = contestStatus(contest);
   const problems = status === 'upcoming'
     ? []
-    : db.prepare('SELECT id, letter, title, type, sort_order FROM problems WHERE contest_id = ? ORDER BY sort_order, id').all(contest.id);
+    : db.prepare('SELECT id, letter, title, type, statement_image, sort_order FROM problems WHERE contest_id = ? ORDER BY sort_order, id').all(contest.id);
   res.json({
     contest: {
       id: contest.id, name: contest.name,
@@ -59,20 +60,28 @@ router.get('/submissions/mine', requireUser, (req, res) => {
 
 // 提交：选填题提交文本；大题提交图片（multipart）
 router.post('/submissions', requireUser, submissionUpload.single('image'), (req, res) => {
+  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
   const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
+  if (!contest) { dropFile(); return res.status(404).json({ error: '比赛不存在' }); }
   const status = contestStatus(contest);
   if (status !== 'running') {
+    dropFile();
     return res.status(403).json({ error: status === 'upcoming' ? '比赛尚未开始' : '比赛已结束，无法提交' });
+  }
+  if (!req.user.username) {
+    dropFile();
+    return res.status(403).json({ error: '请先设置用户名后再提交' });
   }
   const pid = parseInt(req.body && req.body.problem_id, 10);
   const problem = db.prepare('SELECT * FROM problems WHERE id = ? AND contest_id = ?').get(pid, contest.id);
-  if (!problem) return res.status(404).json({ error: '题目不存在' });
+  if (!problem) { dropFile(); return res.status(404).json({ error: '题目不存在' }); }
 
   let answerText = null, answerImage = null;
   if (problem.type === 'proof') {
     if (!req.file) return res.status(400).json({ error: '大题必须上传解答图片' });
     answerImage = path.basename(req.file.path);
   } else {
+    dropFile();
     const text = String((req.body && req.body.answer_text) || '').trim();
     if (!text) return res.status(400).json({ error: '请填写答案' });
     if (text.length > 500) return res.status(400).json({ error: '答案过长（最多 500 字符）' });

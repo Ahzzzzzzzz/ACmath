@@ -136,12 +136,15 @@ function toast(msg, ok = true) {
 }
 
 /* ---------- 弹窗 ---------- */
-function openModal(html) {
+function openModal(html, opts) {
   closeModal();
+  const closable = !(opts && opts.closable === false);
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   mask.innerHTML = `<div class="modal">${html}</div>`;
-  mask.addEventListener('click', e => { if (e.target === mask) closeModal(); });
+  if (closable) {
+    mask.addEventListener('click', e => { if (e.target === mask) closeModal(); });
+  }
   document.body.appendChild(mask);
   return mask;
 }

@@ -73,12 +73,19 @@ function askUsername() {
       <label>用户名</label>
       <input type="text" id="uname" placeholder="例如：ZhangSan" maxlength="20" autocomplete="off">
       <div class="actions">
+        <button class="btn ghost" id="u-logout">退出登录</button>
         <button class="btn" id="ok">确定</button>
       </div>
-    `);
+    `, { closable: false });
     const input = mask.querySelector('#uname');
     const ok = mask.querySelector('#ok');
-    ok.addEventListener('click', async () => {
+    mask.querySelector('#u-logout').addEventListener('click', () => {
+      API.clearToken();
+      closeModal();
+      resolve();
+    });
+    const submit = async () => {
+      ok.disabled = true;
       try {
         await API.post('/api/username', { username: input.value });
         toast('用户名设置成功');
@@ -86,10 +93,20 @@ function askUsername() {
         location.href = 'contest.html';
         resolve();
       } catch (err) {
-        toast(err.message, false);
+        if (err && err.status === 401) {
+          API.clearToken();
+          closeModal();
+          toast(err.message || '登录已失效，请重新登录', false);
+          resolve();
+          return;
+        }
+        toast((err && err.message) || '设置失败', false);
+        ok.disabled = false;
+        input.focus();
       }
-    });
-    input.addEventListener('keydown', e => { if (e.key === 'Enter') ok.click(); });
+    };
+    ok.addEventListener('click', submit);
+    input.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) submit(); });
     setTimeout(() => input.focus(), 50);
   });
 }

@@ -282,7 +282,7 @@ function openEditProblem(id) {
       if (hasFile) {
         const dataUrl = await fileToJpeg(fileInput.files[0]);
         form = new FormData();
-        form.append('image', dataUrlToBlob(dataUrl), 'statement.jpg');
+        form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
         form.append('type', mask.querySelector('#ep-type').value);
         form.append('title', mask.querySelector('#ep-title').value);
         form.append('answer_text', mask.querySelector('#ep-answer').value);

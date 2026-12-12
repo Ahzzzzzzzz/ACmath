@@ -51,9 +51,14 @@ CREATE TABLE IF NOT EXISTS submissions (
   judged_by TEXT NOT NULL DEFAULT 'ai'
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(lower(username));
 CREATE INDEX IF NOT EXISTS idx_sub_contest ON submissions(contest_id);
 CREATE INDEX IF NOT EXISTS idx_sub_user ON submissions(user_id);
+`);
+
+// 迁移：用户名唯一索引从全局改为按比赛隔离（允许老选手在新比赛复用同名）
+db.exec(`
+DROP INDEX IF EXISTS idx_users_username;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_contest_username ON users(contest_id, lower(username));
 `);
 
 // 迁移：单会话版本号（同一账号同时只允许一个登录，新登录踢掉旧会话）

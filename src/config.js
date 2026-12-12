@@ -47,8 +47,24 @@ module.exports = {
   ai: {
     textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
     visionProvider: (process.env.AI_VISION_PROVIDER || 'auto').toLowerCase(),
-    deepseek: { key: process.env.DEEPSEEK_API_KEY || '', base: 'https://api.deepseek.com/v1', model: process.env.DEEPSEEK_MODEL || 'deepseek-chat' },
-    glm: { key: process.env.GLM_API_KEY || '', base: 'https://open.bigmodel.cn/api/paas/v4', model: process.env.GLM_MODEL || 'glm-4v-flash' },
-    doubao: { key: process.env.DOUBAO_API_KEY || '', base: 'https://ark.cn-beijing.volces.com/api/v3', model: process.env.DOUBAO_MODEL || 'doubao-1-5-vision-pro-32k-250115' }
+    timeoutMs: Math.max(10000, parseInt(process.env.AI_TIMEOUT_MS || '180000', 10) || 180000),
+    deepseek: {
+      key: process.env.DEEPSEEK_API_KEY || '',
+      base: 'https://api.deepseek.com/v1',
+      model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      reasoningEffort: (process.env.DEEPSEEK_REASONING_EFFORT || '').trim()
+    },
+    glm: {
+      key: process.env.GLM_API_KEY || '',
+      base: 'https://open.bigmodel.cn/api/paas/v4',
+      model: process.env.GLM_MODEL || 'glm-4v-flash',
+      reasoningEffort: (process.env.GLM_REASONING_EFFORT || '').trim()
+    },
+    doubao: {
+      key: process.env.DOUBAO_API_KEY || '',
+      base: 'https://ark.cn-beijing.volces.com/api/v3',
+      model: process.env.DOUBAO_MODEL || 'doubao-1-5-vision-pro-32k-250115',
+      reasoningEffort: (process.env.DOUBAO_REASONING_EFFORT || '').trim()
+    }
   }
 };

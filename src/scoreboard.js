@@ -10,7 +10,7 @@ function contestStatus(contest, now = Date.now()) {
 
 // 分钟数 -> "h:mm"
 function fmtTime(min) {
-  const total = Math.floor(min);
+  const total = Math.max(0, Math.floor(min));
   const h = Math.floor(total / 60);
   const m = total % 60;
   return `${h}:${String(m).padStart(2, '0')}`;
@@ -29,26 +29,38 @@ function computeScoreboard(contestId, now = Date.now()) {
   const users = db.prepare('SELECT id, username FROM users WHERE contest_id = ? AND username IS NOT NULL').all(contestId);
   const subs = db.prepare('SELECT id, problem_id, user_id, verdict, submit_time FROM submissions WHERE contest_id = ? ORDER BY submit_time ASC, id ASC').all(contestId);
 
+  const probStats = {};
+  for (const p of problems) probStats[p.id] = { acCount: 0, tryUsers: 0, subCount: 0 };
+
   const rows = users.map(u => {
     const mine = subs.filter(s => s.user_id === u.id);
     const per = {};
     let solved = 0, penalty = 0, lastAc = 0;
     for (const p of problems) {
       const ps = mine.filter(s => s.problem_id === p.id);
+      if (ps.length > 0) probStats[p.id].tryUsers++;
       let wrongs = 0, pending = 0;
       let ac = null;
+      let effectiveSubs = 0;
       for (const s of ps) {
+        effectiveSubs++;
         if (s.verdict === 'AC') { ac = s; break; }
         if (s.verdict === 'WA') wrongs++;
         else pending++;
       }
+      probStats[p.id].subCount += effectiveSubs;
       if (ac) {
         solved++;
-        const base = (ac.submit_time - contest.start_time) / 60000;
+        probStats[p.id].acCount++;
+        const base = Math.max(0, (ac.submit_time - contest.start_time) / 60000);
         const min = base + wrongs * 20;
         penalty += min;
         lastAc = Math.max(lastAc, ac.submit_time);
-        per[p.id] = { solved: true, wrongs, pending: 0, time: fmtTime(min), rawTime: fmtTime(base), acTime: ac.submit_time };
+        per[p.id] = {
+          solved: true, wrongs, pending: 0,
+          time: fmtTime(min), rawTime: fmtTime(base), rawMin: Math.floor(base),
+          acTime: ac.submit_time
+        };
       } else {
         per[p.id] = { solved: false, wrongs, pending };
       }
@@ -79,10 +91,24 @@ function computeScoreboard(contestId, now = Date.now()) {
       start_time: contest.start_time, end_time: contest.end_time,
       status: contestStatus(contest, now), server_time: now
     },
-    problems: problems.map(p => ({ id: p.id, letter: p.letter, title: p.title, type: p.type })),
+    problems: problems.map(p => ({
+      id: p.id, letter: p.letter, title: p.title, type: p.type,
+      acCount: probStats[p.id].acCount,
+      tryUsers: probStats[p.id].tryUsers,
+      subCount: probStats[p.id].subCount
+    })),
     firstBlood,
     rows: rows.map((r, i) => ({ rank: i + 1, ...r }))
   };
 }
 
-module.exports = { computeScoreboard, contestStatus, fmtTime };
+// 统一广播排行榜到比赛房间与管理后台
+function broadcastScoreboard(contestId, io) {
+  if (!io || !contestId) return;
+  const sb = computeScoreboard(contestId);
+  if (!sb) return;
+  io.to(`contest:${contestId}`).emit('scoreboard', sb);
+  io.to('admin').emit('scoreboard', sb);
+}
+
+module.exports = { computeScoreboard, broadcastScoreboard, contestStatus, fmtTime };

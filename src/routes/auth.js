@@ -2,7 +2,7 @@
 const express = require('express');
 const db = require('../db');
 const { sign, requireUser, checkAdminPassword } = require('../auth');
-const { contestStatus } = require('../scoreboard');
+const { contestStatus, broadcastScoreboard } = require('../scoreboard');
 
 const router = express.Router();
 
@@ -10,9 +10,16 @@ const router = express.Router();
 const WINDOW_MS = 5 * 60 * 1000;
 const MAX_FAILS = 30;
 const loginAttempts = new Map(); // ip -> { count, resetAt }
+function pruneLoginAttempts(now) {
+  if (loginAttempts.size <= 500) return;
+  for (const [ip, rec] of loginAttempts) {
+    if (rec.resetAt < now) loginAttempts.delete(ip);
+  }
+}
 function loginRateLimit(req, res, next) {
   const ip = req.ip || 'unknown';
   const now = Date.now();
+  pruneLoginAttempts(now);
   let rec = loginAttempts.get(ip);
   if (!rec || rec.resetAt < now) {
     rec = { count: 0, resetAt: now + WINDOW_MS };
@@ -67,9 +74,11 @@ router.post('/username', requireUser, (req, res) => {
   if (raw.length > 20) return res.status(400).json({ error: '用户名不能超过 20 个字符' });
   if (/[\s\u0000-\u001f]/.test(raw)) return res.status(400).json({ error: '用户名不能包含空格或控制字符' });
   if (req.user.username) return res.status(400).json({ error: '用户名已设置，不可修改' });
-  const dup = db.prepare('SELECT id FROM users WHERE lower(username) = lower(?) AND id != ?').get(raw, req.user.id);
+  const dup = db.prepare('SELECT id FROM users WHERE contest_id = ? AND lower(username) = lower(?) AND id != ?')
+    .get(req.user.contest_id, raw, req.user.id);
   if (dup) return res.status(409).json({ error: '该用户名已被占用，请换一个' });
   db.prepare('UPDATE users SET username = ? WHERE id = ?').run(raw, req.user.id);
+  broadcastScoreboard(req.user.contest_id, req.app.get('io'));
   res.json({ username: raw });
 });
 

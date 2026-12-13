@@ -46,6 +46,7 @@ module.exports = {
   dbFile: path.join(DATA_DIR, 'acmath.db'),
   ai: {
     textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
+    blankProvider: (process.env.AI_BLANK_PROVIDER || 'auto').toLowerCase(),
     visionProvider: (process.env.AI_VISION_PROVIDER || 'auto').toLowerCase(),
     timeoutMs: Math.max(10000, parseInt(process.env.AI_TIMEOUT_MS || '180000', 10) || 180000),
     deepseek: {

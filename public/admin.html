@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.4.4">
+  <link rel="stylesheet" href="css/style.css?v=0.4.6">
 </head>
 <body>
   <header class="topbar">
@@ -90,7 +90,7 @@
             <div><label>题型</label>
               <select id="p-type">
                 <option value="choice">选择题</option>
-                <option value="blank">填空题</option>
+                <option value="blank">填空题（提交图片）</option>
                 <option value="proof">大题（提交图片）</option>
               </select>
             </div>
@@ -98,10 +98,10 @@
             <div><label>题面图片（可选）</label><input type="file" id="p-stmt" accept="image/*"></div>
           </div>
           <div class="form-row" id="p-answer-row">
-            <div class="grow-2"><label>标准答案（选择题填选项字母，如 B；填空题填答案）</label><input type="text" id="p-answer"></div>
+            <div class="grow-2"><label>标准答案（选择题填选项字母如 B；填空题填标准答案供 AI 视觉判题比对）</label><input type="text" id="p-answer"></div>
           </div>
           <div class="form-row hidden" id="p-rubric-row">
-            <div class="grow-2"><label>评分要点（可选，供 AI 判题参考）</label><textarea id="p-rubric" rows="2"></textarea></div>
+            <div class="grow-2"><label>评分要点（可选，供填空题 / 大题 AI 判题参考）</label><textarea id="p-rubric" rows="2"></textarea></div>
           </div>
           <div class="actions" style="margin-top:14px;justify-content:flex-start">
             <button class="btn" id="p-create">添加题目</button>
@@ -241,7 +241,7 @@
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.4.4"></script>
-  <script src="js/admin.js?v=0.4.4"></script>
+  <script src="js/common.js?v=0.4.6"></script>
+  <script src="js/admin.js?v=0.4.6"></script>
 </body>
 </html>

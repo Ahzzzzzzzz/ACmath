@@ -225,11 +225,87 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(r.data.problems.length === 0, '比赛未开始看不到题目');
   r = await api('POST', '/api/admin/contests', { name: '已结束赛', start_time: now - 7200000, end_time: now - 3600000 }, admin);
   const pastCid = r.data.id;
+  const pastStmtForm = new FormData();
+  pastStmtForm.append('contest_id', String(pastCid));
+  pastStmtForm.append('type', 'blank');
+  pastStmtForm.append('title', '赛后填空题');
+  pastStmtForm.append('answer_text', '1/2');
+  pastStmtForm.append('rubric', '等价小数 0.5 亦判 AC');
+  pastStmtForm.append('statement_image', new Blob([fs.readFileSync(FIXTURE_STMT)]), 'statement.jpg');
+  r = await api('POST', '/api/admin/problems', pastStmtForm, admin, true);
+  ok(r.status === 200 && r.data.letter === 'A', '已结束赛添加带题面图填空题');
+  r = await api('GET', `/api/admin/problems?contest_id=${pastCid}`, null, admin);
+  const pastStmtFile = r.data[0].statement_image;
   await api('POST', '/api/admin/users/generate', { contest_id: pastCid, count: 1, length: 8 }, admin);
   r = await api('GET', `/api/admin/users?contest_id=${pastCid}`, null, admin);
-  r = await api('POST', '/api/login', { contest_id: pastCid, password: r.data[0].password });
-  r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, r.data.token);
+  const pastPwd = r.data[0].password;
+  r = await api('POST', '/api/login', { contest_id: pastCid, password: pastPwd });
+  const pastToken = r.data.token;
+  r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, pastToken);
   ok(r.status === 403 && /已结束/.test(r.data.error), '比赛已结束不能提交');
+
+  // 13.5 赛后公开浏览（无需登录）与赛后密码导出个人 PDF
+  console.log('[8.5] 赛后公开访问与密码导出 PDF');
+  r = await api('GET', `/api/public/contests/${cid}`);
+  ok(r.status === 403, '进行中比赛拒绝免密公开进入');
+  r = await api('GET', `/api/public/contests/${cid}/scoreboard`);
+  ok(r.status === 403, '进行中比赛拒绝免密公开查看榜单');
+  r = await api('POST', `/api/contests/${cid}/export-pdf`, { password: pwd1 });
+  ok(r.status === 403, '进行中比赛禁止凭密码导出 PDF');
+  r = await api('GET', `/api/public/contests/${futureCid}`);
+  ok(r.status === 403, '未开始比赛拒绝免密公开进入');
+
+  r = await api('GET', `/api/public/contests/${pastCid}`);
+  ok(
+    r.status === 200 && r.data.public_view === true && r.data.me === null &&
+    Array.isArray(r.data.problems) && r.data.problems.length === 1 &&
+    !('answer_text' in r.data.problems[0]) && !('rubric' in r.data.problems[0]),
+    '已结束比赛免密公开进入成功且不泄露标准答案与评分要点'
+  );
+  r = await api('GET', `/api/public/contests/${pastCid}/scoreboard`);
+  ok(r.status === 200 && r.data.contest && r.data.contest.status === 'ended', '已结束比赛免密公开查看终榜');
+  const pastStmtRes = await fetch(`${BASE}/api/files/statements/${pastStmtFile}`);
+  ok(pastStmtRes.status === 200, '已结束比赛题面图片无需 token 即可公开查看');
+
+  r = await api('POST', `/api/contests/${pastCid}/export-pdf`, { password: '' });
+  ok(r.status === 400, '赛后密码导出空密码被拒绝');
+  r = await api('POST', `/api/contests/${pastCid}/export-pdf`, { password: 'wrong-password' });
+  ok(r.status === 403, '赛后密码导出错误密码被拒绝');
+  const pwdPdfRes = await fetch(`${BASE}/api/contests/${pastCid}/export-pdf`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: pastPwd })
+  });
+  const pwdPdfBuf = Buffer.from(await pwdPdfRes.arrayBuffer());
+  ok(
+    pwdPdfRes.status === 200 &&
+    (pwdPdfRes.headers.get('content-type') || '').includes('application/pdf') &&
+    pwdPdfBuf.length > 400 &&
+    pwdPdfBuf.subarray(0, 4).toString() === '%PDF',
+    `赛后凭选手密码直接导出个人 PDF 成功（${pwdPdfBuf.length} 字节）`
+  );
+  // 密码导出不应踢掉已有会话
+  r = await api('GET', '/api/contest', null, pastToken);
+  ok(r.status === 200, '赛后密码导出 PDF 不影响选手已有登录会话');
+
+  // 13.6 填空题图片提交与选择题大小写判题（mock 模式）
+  r = await api('POST', '/api/admin/problems', { contest_id: cid, type: 'blank', title: '填空题C', answer_text: '0.5', rubric: '数学等价即可' }, admin);
+  ok(r.status === 200 && r.data.letter === 'C', '添加填空题 C');
+  const blankId = r.data.id;
+  r = await api('POST', '/api/submissions', { problem_id: blankId, answer_text: '0.5' }, t1);
+  ok(r.status === 400 && /图片/.test(r.data.error), '填空题纯文本提交被拒绝（必须上传图片）');
+  r = await api('POST', '/api/submissions', fileForm(blankId, FIXTURE_ANSWER), t1, true);
+  ok(r.status === 200 && r.data.id, '填空题上传答案图片提交成功');
+  await api('POST', '/api/submissions', { problem_id: choiceId, answer_text: 'b' }, t3b);
+  await new Promise(res => setTimeout(res, 1200));
+  r = await api('GET', `/api/admin/submissions?contest_id=${cid}&problem_id=${blankId}`, null, admin);
+  const blankSub = (r.data || [])[0];
+  ok(blankSub && !!blankSub.answer_image && blankSub.verdict === 'AC', '填空题图片提交已保存并完成判题');
+  const blankOwnImg = await fetch(`${BASE}/api/files/submissions/${blankSub.answer_image}?token=${t1}`);
+  const blankOtherImg = await fetch(`${BASE}/api/files/submissions/${blankSub.answer_image}?token=${t2}`);
+  ok(blankOwnImg.status === 200 && blankOtherImg.status === 403, '填空题提交图片权限隔离正确（本人可看，他人 403）');
+  r = await api('GET', `/api/admin/submissions?contest_id=${cid}&problem_id=${choiceId}`, null, admin);
+  ok((r.data || []).some(s => s.answer_text === 'b' && s.verdict === 'AC'), '选择题本地比对忽略大小写（b 判 AC）');
 
   // 14. 次管理员生成、登录、权限与删除失效
   console.log('[9] 次管理员全流程');

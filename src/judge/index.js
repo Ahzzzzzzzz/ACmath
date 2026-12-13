@@ -40,6 +40,71 @@ function buildTextMessages(problem, answerText) {
   ];
 }
 
+function buildBlankMessages(problem, answerText, statementDataUrl) {
+  const text = [
+    statementDataUrl
+      ? `下面附带【题目原题】图片。请结合原题、标准答案与评分要点，判定学生的考研数学填空题答案是否正确。`
+      : `请判定下面这道考研数学填空题的学生答案是否正确。`,
+    `题目：${problem.title || '（无标题）'}`,
+    `类型：填空题`,
+    `标准答案：${problem.answer_text || '（未设置，请结合原题自行推导后判定）'}`,
+    ...(problem.rubric ? [`评分要点：${problem.rubric}`] : []),
+    `学生答案：${answerText}`,
+    `判题规则：`,
+    `1. 数学上完全等价的不同写法均判 AC（如 1/2 与 0.5、\\frac{1}{2}，sqrt(2) 与 \\sqrt{2}，pi 与 π，ln2 与 \\ln 2，e^x 与 exp(x)，等价根式/分式/代数化简，全角与半角符号及空格差异等）；`,
+    `2. 若包含多个空，须各空按顺序均与标准答案数学等价才判 AC；`,
+    `3. 存在计算错误、数值误差（题目未要求近似时）、符号错误、漏解/多解、区间开闭端点错误或概念错误，均判 WA；`,
+    `4. 只输出合法 JSON：{"verdict":"AC"或"WA","reason":"一句话简短理由，WA 时简要指出错误，避免未转义反斜杠"}`
+  ].join('\n');
+
+  if (statementDataUrl) {
+    return [
+      { role: 'system', content: SYSTEM },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text },
+          { type: 'image_url', image_url: { url: statementDataUrl } }
+        ]
+      }
+    ];
+  }
+  return [
+    { role: 'system', content: SYSTEM },
+    { role: 'user', content: text }
+  ];
+}
+
+function buildBlankVisionMessages(problem, answerDataUrl, statementDataUrl) {
+  const content = [
+    {
+      type: 'text',
+      text: [
+        statementDataUrl
+          ? `下面共有两张图片：第一张图片是【题目原题】，第二张图片是【学生的填空题作答图片】。请结合题目原题、标准答案与评分要点，识别图片中学生的最终答案并判定是否正确。`
+          : `请识别下面这张考研数学填空题作答图片中学生的最终答案，并结合标准答案判定是否正确。`,
+        `题目：${problem.title || '（无标题）'}`,
+        `类型：填空题（图片提交）`,
+        `标准答案：${problem.answer_text || '（未设置，请结合原题自行推导后判定）'}`,
+        ...(problem.rubric ? [`评分要点：${problem.rubric}`] : []),
+        `判题规则：`,
+        `1. 填空题以学生的最终答案为准，不要求书写完整证明或推导过程；若图片中含草稿过程，请以最终结论/答案为准；`,
+        `2. 数学上完全等价的不同表达均判 AC（如 1/2 与 0.5、等价根式/分式/三角/指数/对数化简形式等）；若为多空填空题，须各空按顺序均数学等价才判 AC；`,
+        `3. 最终答案数值/表达式错误、符号错误、漏解/多解、区间开闭端点错误，或字迹过于模糊无法确认最终答案，均判 WA；`,
+        `4. 只输出合法 JSON：{"verdict":"AC"或"WA","reason":"一句话简短理由，先说明识别到的学生答案，WA 时简要指出错误，避免未转义反斜杠"}`
+      ].join('\n')
+    }
+  ];
+  if (statementDataUrl) {
+    content.push({ type: 'image_url', image_url: { url: statementDataUrl } });
+  }
+  content.push({ type: 'image_url', image_url: { url: answerDataUrl } });
+  return [
+    { role: 'system', content: SYSTEM },
+    { role: 'user', content }
+  ];
+}
+
 function buildVisionMessages(problem, answerDataUrl, statementDataUrl) {
   const content = [
     {
@@ -67,11 +132,14 @@ function buildVisionMessages(problem, answerDataUrl, statementDataUrl) {
   ];
 }
 
-// mock 文本判题：与标准答案逐字符一致（忽略空白）即 AC，否则 WA
+// mock 文本判题：选择题忽略大小写与空白比对；其余题型忽略空白逐字符比对
 function mockJudgeText(problem, answerText) {
   const a = String(problem.answer_text || '').trim().replace(/\s+/g, '');
   const b = String(answerText || '').trim().replace(/\s+/g, '');
-  return a && a === b
+  const matched = problem.type === 'choice'
+    ? (Boolean(a) && a.toUpperCase() === b.toUpperCase())
+    : (Boolean(a) && a === b);
+  return matched
     ? { verdict: 'AC', reason: '（mock：与标准答案一致）' }
     : { verdict: 'WA', reason: '（mock：与标准答案不一致）' };
 }
@@ -108,6 +176,50 @@ async function judgeSubmission(submissionId) {
           withStatementImage: Boolean(statementDataUrl)
         };
       }
+    } else if (problem.type === 'blank') {
+      const provider = pickProvider('blank');
+      if (sub.answer_image) {
+        // 填空题图片提交：走视觉 AI 判题（附带原题图 + 答案图 + 标准答案 + 可选评分要点）
+        if (provider.mock) {
+          result = { verdict: 'AC', reason: '（mock：填空题图片判题默认 AC，仅供测试演示）' };
+          meta = { provider: 'mock', model: '-', latencyMs: 0 };
+        } else {
+          const answerFile = path.join(config.submissionDir, sub.answer_image);
+          if (!fs.existsSync(answerFile)) throw new Error('提交图片文件不存在');
+          const answerDataUrl = fileToDataUrl(answerFile);
+          let statementDataUrl = null;
+          if (problem.statement_image) {
+            const stmtFile = path.join(config.statementDir, problem.statement_image);
+            if (fs.existsSync(stmtFile)) statementDataUrl = fileToDataUrl(stmtFile);
+          }
+          result = await chatCompletion(provider, buildBlankVisionMessages(problem, answerDataUrl, statementDataUrl));
+          meta = {
+            provider: provider.name, model: provider.model,
+            latencyMs: Date.now() - t0, usage: result.usage || null,
+            withStatementImage: Boolean(statementDataUrl)
+          };
+        }
+      } else if (sub.answer_text) {
+        // 兼容历史纯文本填空提交的重判
+        if (provider.mock) {
+          result = mockJudgeText(problem, sub.answer_text);
+          meta = { provider: 'mock', model: '-', latencyMs: 0 };
+        } else {
+          let statementDataUrl = null;
+          if (provider.vision && problem.statement_image) {
+            const stmtFile = path.join(config.statementDir, problem.statement_image);
+            if (fs.existsSync(stmtFile)) statementDataUrl = fileToDataUrl(stmtFile);
+          }
+          result = await chatCompletion(provider, buildBlankMessages(problem, sub.answer_text, statementDataUrl));
+          meta = {
+            provider: provider.name, model: provider.model,
+            latencyMs: Date.now() - t0, usage: result.usage || null,
+            withStatementImage: Boolean(statementDataUrl)
+          };
+        }
+      } else {
+        throw new Error('提交图片文件不存在');
+      }
     } else {
       const provider = pickProvider('text');
       if (provider.mock) {
@@ -129,4 +241,11 @@ async function judgeSubmission(submissionId) {
   return db.prepare('SELECT * FROM submissions WHERE id = ?').get(submissionId);
 }
 
-module.exports = { judgeSubmission, buildVisionMessages };
+module.exports = {
+  judgeSubmission,
+  buildTextMessages,
+  buildBlankMessages,
+  buildBlankVisionMessages,
+  buildVisionMessages,
+  mockJudgeText
+};

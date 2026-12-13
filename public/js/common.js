@@ -1,7 +1,7 @@
 'use strict';
 
 // 前端版本号（页面底部展示，便于确认加载的是否为新版）
-const AC_VERSION = '0.3.4';
+const AC_VERSION = '0.4.6';
 
 /* ---------- 通用请求封装 ----------
  * 选手令牌与管理令牌分开存储，互不覆盖：
@@ -44,8 +44,8 @@ const API = {
   adel(u) { return this.req('DELETE', u, null, false, true); }
 };
 
-/* ---------- 解析选手令牌中的角色（不校验签名，仅用于页面跳转） ---------- */
-function tokenRole() {
+/* ---------- 解析选手令牌载荷（不校验签名，仅用于页面跳转与状态判断） ---------- */
+function tokenPayload() {
   try {
     const t = API.token();
     if (!t) return null;
@@ -53,9 +53,16 @@ function tokenRole() {
     if (parts.length !== 3) return null;
     let s = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     while (s.length % 4) s += '=';
-    const payload = JSON.parse(atob(s));
-    return payload.role || null;
+    return JSON.parse(atob(s));
   } catch { return null; }
+}
+function tokenRole() {
+  const p = tokenPayload();
+  return (p && p.role) || null;
+}
+function tokenContestId() {
+  const p = tokenPayload();
+  return p && p.contest_id ? parseInt(p.contest_id, 10) : null;
 }
 
 /* ---------- 工具函数 ---------- */

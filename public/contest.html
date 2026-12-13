@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>比赛 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.3.4">
+  <link rel="stylesheet" href="css/style.css?v=0.4.6">
 </head>
 <body>
   <header class="topbar">
@@ -32,15 +32,35 @@
 
     <section id="tab-records" class="hidden">
       <div class="card">
-        <div class="records-head hidden" id="records-ended-bar">
-          <span class="records-tip">比赛已结束，已解锁 AI / 管理员判题评语。</span>
-          <button class="btn ghost sm" id="dl-my-report">下载我的提交报告（PDF）</button>
+        <div class="public-export-box hidden" id="records-public-box">
+          <h2>赛后个人提交报告（PDF）与记录查询</h2>
+          <p class="login-hint">
+            比赛已结束，所有人均可直接浏览题目与终榜。参赛选手输入本场密码即可直接导出包含提交时间、作答内容、提交图片与判题评语的个人 PDF 报告，也可登录查看在线提交记录。
+          </p>
+          <div class="form-row">
+            <div class="grow-2">
+              <label>本场选手密码</label>
+              <input type="password" id="pub-export-pwd" placeholder="请输入你的选手密码" autocomplete="off">
+            </div>
+            <div>
+              <button class="btn" id="pub-export-pdf-btn">导出我的 PDF</button>
+            </div>
+            <div>
+              <button class="btn ghost" id="pub-login-records-btn">登录查看在线记录</button>
+            </div>
+          </div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr id="records-head-row"><th>提交时间</th><th>题目</th><th>结果</th><th>提交内容</th></tr></thead>
-            <tbody id="records-body"></tbody>
-          </table>
+        <div id="records-auth-box">
+          <div class="records-head hidden" id="records-ended-bar">
+            <span class="records-tip">比赛已结束，已解锁 AI / 管理员判题评语。</span>
+            <button class="btn ghost sm" id="dl-my-report">下载我的提交报告（PDF）</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr id="records-head-row"><th>提交时间</th><th>题目</th><th>结果</th><th>提交内容</th></tr></thead>
+              <tbody id="records-body"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -53,7 +73,7 @@
   <p class="footer-note">ACmath · ICPC 制考研数学训练</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.3.4"></script>
-  <script src="js/contest.js?v=0.3.4"></script>
+  <script src="js/common.js?v=0.4.6"></script>
+  <script src="js/contest.js?v=0.4.6"></script>
 </body>
 </html>

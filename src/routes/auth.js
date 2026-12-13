@@ -1,36 +1,18 @@
 'use strict';
 const express = require('express');
 const db = require('../db');
-const { sign, requireUser, checkAdminPassword, findSubAdminByPassword } = require('../auth');
+const {
+  sign,
+  requireUser,
+  checkAdminPassword,
+  findSubAdminByPassword,
+  loginRateLimit,
+  loginFailed,
+  loginSucceeded
+} = require('../auth');
 const { contestStatus, broadcastScoreboard } = require('../scoreboard');
 
 const router = express.Router();
-
-// ---- 登录限速（防公网暴力破解）：同一 IP 5 分钟内最多 30 次失败尝试 ----
-const WINDOW_MS = 5 * 60 * 1000;
-const MAX_FAILS = 30;
-const loginAttempts = new Map(); // ip -> { count, resetAt }
-function pruneLoginAttempts(now) {
-  if (loginAttempts.size <= 500) return;
-  for (const [ip, rec] of loginAttempts) {
-    if (rec.resetAt < now) loginAttempts.delete(ip);
-  }
-}
-function loginRateLimit(req, res, next) {
-  const ip = req.ip || 'unknown';
-  const now = Date.now();
-  pruneLoginAttempts(now);
-  let rec = loginAttempts.get(ip);
-  if (!rec || rec.resetAt < now) {
-    rec = { count: 0, resetAt: now + WINDOW_MS };
-    loginAttempts.set(ip, rec);
-  }
-  if (rec.count >= MAX_FAILS) return res.status(429).json({ error: '尝试次数过多，请 5 分钟后再试' });
-  req._rateRec = rec;
-  next();
-}
-function loginFailed(req) { if (req._rateRec) req._rateRec.count++; }
-function loginSucceeded(req) { if (req._rateRec) req._rateRec.count = 0; }
 
 // 公开：比赛列表（登录页用）
 router.get('/contests', (req, res) => {

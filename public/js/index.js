@@ -7,8 +7,11 @@
     localStorage.removeItem('acmath_kick_msg');
     setTimeout(() => toast(kick, false), 400);
   }
-  // 只有选手令牌才跳转到比赛页；管理员令牌停留在本页（公开比赛列表）
-  if (tokenRole() === 'user') { location.href = 'contest.html'; return; }
+  // 只有选手令牌才默认跳转到比赛页；管理员令牌或显式浏览列表（?browse=1）停留在本页
+  const browse = new URLSearchParams(location.search).has('browse');
+  if (tokenRole() === 'user' && !browse) { location.href = 'contest.html'; return; }
+  const fn = document.querySelector('.footer-note');
+  if (fn) fn.textContent = `ACmath v${AC_VERSION} · ICPC 制考研数学训练`;
   const listEl = document.getElementById('contest-list');
   try {
     const contests = await API.get('/api/contests');
@@ -21,10 +24,20 @@
         ${statusChip(c.status)}
         <div class="name">${esc(c.name)}</div>
         <div class="time">${fmtDate(c.start_time)} ～ ${fmtDate(c.end_time)}</div>
+        ${c.status === 'ended' ? '<div class="card-hint">点击直接进入查看题目、终榜，选手可凭密码导出 PDF →</div>' : ''}
       </div>
     `).join('');
     listEl.querySelectorAll('.contest-card').forEach(card => {
-      card.addEventListener('click', () => showLogin(parseInt(card.dataset.id, 10), contests.find(c => c.id === parseInt(card.dataset.id, 10))));
+      card.addEventListener('click', () => {
+        const cid = parseInt(card.dataset.id, 10);
+        const contest = contests.find(c => c.id === cid);
+        if (!contest) return;
+        if (contest.status === 'ended') {
+          location.href = `contest.html?contest_id=${cid}`;
+          return;
+        }
+        showLogin(cid, contest);
+      });
     });
   } catch (err) {
     listEl.innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;

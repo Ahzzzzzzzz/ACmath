@@ -370,7 +370,7 @@ document.getElementById('refresh-contests').addEventListener('click', async () =
 const pTypeRowToggle = () => {
   const t = document.getElementById('p-type').value;
   document.getElementById('p-answer-row').classList.toggle('hidden', t === 'proof');
-  document.getElementById('p-rubric-row').classList.toggle('hidden', t !== 'proof');
+  document.getElementById('p-rubric-row').classList.toggle('hidden', t === 'choice');
 };
 document.getElementById('p-type').addEventListener('change', pTypeRowToggle);
 
@@ -392,7 +392,7 @@ async function renderProblems() {
       <td>${esc(p.title) || '（无标题）'}</td>
       <td>${typeName[p.type] || esc(p.type)}</td>
       <td>${p.statement_image ? `<a href="${tokenUrlAdmin(`/api/files/statements/${encodeURIComponent(p.statement_image)}`)}" target="_blank">查看</a>` : '—'}</td>
-      <td style="max-width:220px;white-space:normal">${esc(p.answer_text || p.rubric || '—')}</td>
+      <td style="max-width:220px;white-space:normal">${esc([p.answer_text, p.rubric].filter(Boolean).join(' ｜ ') || '—')}</td>
       <td>
         <button class="btn ghost sm" data-edit="${p.id}">编辑</button>
         <button class="btn red sm" data-del="${p.id}">删除</button>
@@ -417,13 +417,13 @@ function openEditProblem(id) {
     <label>题型</label>
     <select id="ep-type">
       <option value="choice" ${p.type === 'choice' ? 'selected' : ''}>选择题</option>
-      <option value="blank" ${p.type === 'blank' ? 'selected' : ''}>填空题</option>
-      <option value="proof" ${p.type === 'proof' ? 'selected' : ''}>大题</option>
+      <option value="blank" ${p.type === 'blank' ? 'selected' : ''}>填空题（提交图片）</option>
+      <option value="proof" ${p.type === 'proof' ? 'selected' : ''}>大题（提交图片）</option>
     </select>
     <label>题目名称</label><input type="text" id="ep-title" value="${esc(p.title)}">
     <label>替换题面图片（可选）</label><input type="file" id="ep-stmt" accept="image/*">
     <label>标准答案</label><input type="text" id="ep-answer" value="${esc(p.answer_text || '')}">
-    <label>评分要点（大题用）</label><textarea id="ep-rubric" rows="2">${esc(p.rubric || '')}</textarea>
+    <label>评分要点（填空题 / 大题 AI 判题参考，可选）</label><textarea id="ep-rubric" rows="2">${esc(p.rubric || '')}</textarea>
     <div class="actions">
       <button class="btn ghost" id="cancel">取消</button>
       <button class="btn" id="save">保存</button>

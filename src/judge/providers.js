@@ -32,8 +32,40 @@ const PROVIDER_DEFS = {
 // 记录运行时已确认不支持 extra 参数的「服务商:模型」，后续请求自动跳过 extra
 const extraUnsupported = new Set();
 
-// kind: 'text'（选填题）| 'vision'（大题图片）
+// kind: 'text'（选择题文本）| 'blank'（填空题图片，走视觉 AI）| 'vision'（大题图片）
 function pickProvider(kind) {
+  if (kind === 'blank') {
+    const requested = config.ai.blankProvider;
+    if (requested !== 'auto' && PROVIDER_DEFS[requested]) {
+      const def = PROVIDER_DEFS[requested];
+      if (!def.vision && !def.mock) {
+        console.warn(`[judge] 填空题需要图片识别，服务商 ${requested} 不支持视觉输入，将自动选择视觉服务商`);
+      } else if (def.mock || def.key) {
+        return { name: requested, ...def };
+      } else {
+        console.warn(`[judge] 填空题服务商 ${requested} 未配置 API Key，已回退到 mock 模式`);
+        return { name: 'mock', ...PROVIDER_DEFS.mock };
+      }
+    } else if (requested !== 'auto') {
+      console.warn(`[judge] 未知填空题服务商 ${requested}，已按视觉服务商自动选择`);
+    }
+    // 填空题提交图片，默认复用视觉判题服务商（AI_VISION_PROVIDER，优先 glm / doubao）
+    if (config.ai.visionProvider === 'mock') {
+      return { name: 'mock', ...PROVIDER_DEFS.mock };
+    }
+    const preferred = [];
+    for (const p of [config.ai.visionProvider, 'glm', 'doubao']) {
+      if (p && p !== 'auto' && p !== 'mock' && PROVIDER_DEFS[p] && PROVIDER_DEFS[p].vision && !preferred.includes(p)) {
+        preferred.push(p);
+      }
+    }
+    for (const name of preferred) {
+      const def = PROVIDER_DEFS[name];
+      if (def.key) return { name, ...def };
+    }
+    return { name: 'mock', ...PROVIDER_DEFS.mock };
+  }
+
   const requested = kind === 'text' ? config.ai.textProvider : config.ai.visionProvider;
   if (requested !== 'auto' && PROVIDER_DEFS[requested]) {
     const def = PROVIDER_DEFS[requested];

@@ -151,6 +151,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px
 .contest-card:hover { box-shadow: 0 6px 18px rgba(16,24,40,.12); transform: translateY(-2px); }
 .contest-card .name { font-size: 17px; font-weight: 700; margin: 8px 0 6px; }
 .contest-card .time { font-size: 13px; color: var(--muted); }
+.contest-card .card-hint { font-size: 12px; color: var(--brand); margin-top: 8px; font-weight: 600; }
 .empty-tip { color: var(--muted); text-align: center; padding: 40px 0; }
 
 /* ---------- 弹窗 ---------- */
@@ -608,9 +609,25 @@ th { color: var(--muted); font-weight: 600; font-size: 13px; background: #f8fafc
 .banner {
   padding: 10px 16px; border-radius: 8px; margin-bottom: 14px; font-size: 14px;
 }
+.banner.banner-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.banner .banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .banner.running { background: var(--ac-bg); color: var(--ac); }
-.banner.ended { background: #f0f0f0; color: #666; }
+.banner.ended { background: #f0f0f0; color: #555; }
 .banner.upcoming { background: #eef2f7; color: #47536a; }
+
+.public-export-box h2 { margin-bottom: 8px; }
+.public-export-box .form-row { margin-top: 4px; }
 
 .admin-login { max-width: 400px; margin: 80px auto; }
 .login-hint { font-size: 13px; color: var(--muted); line-height: 1.5; margin-bottom: 12px; }

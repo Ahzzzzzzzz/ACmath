@@ -120,6 +120,35 @@ function requirePrimaryAdmin(req, res, next) {
   return requireAdmin(req, res, check);
 }
 
+// ---- 密码验证限速（防公网暴力破解）：同一 IP 5 分钟内最多 30 次失败尝试 ----
+const RATE_WINDOW_MS = 5 * 60 * 1000;
+const RATE_MAX_FAILS = 30;
+const loginAttempts = new Map(); // ip -> { count, resetAt }
+
+function pruneLoginAttempts(now) {
+  if (loginAttempts.size <= 500) return;
+  for (const [ip, rec] of loginAttempts) {
+    if (rec.resetAt < now) loginAttempts.delete(ip);
+  }
+}
+
+function loginRateLimit(req, res, next) {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  pruneLoginAttempts(now);
+  let rec = loginAttempts.get(ip);
+  if (!rec || rec.resetAt < now) {
+    rec = { count: 0, resetAt: now + RATE_WINDOW_MS };
+    loginAttempts.set(ip, rec);
+  }
+  if (rec.count >= RATE_MAX_FAILS) return res.status(429).json({ error: '尝试次数过多，请 5 分钟后再试' });
+  req._rateRec = rec;
+  next();
+}
+
+function loginFailed(req) { if (req._rateRec) req._rateRec.count++; }
+function loginSucceeded(req) { if (req._rateRec) req._rateRec.count = 0; }
+
 module.exports = {
   sign,
   verify,
@@ -129,5 +158,8 @@ module.exports = {
   requireUser,
   requireAnyUser,
   requireAdmin,
-  requirePrimaryAdmin
+  requirePrimaryAdmin,
+  loginRateLimit,
+  loginFailed,
+  loginSucceeded
 };

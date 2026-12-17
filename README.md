@@ -63,8 +63,8 @@
 - **多厂商接入**：支持 DeepSeek、智谱 GLM、豆包（火山方舟）三家 OpenAI 兼容接口，并支持 `auto` 自动选择与 `mock` 离线测试模式
 - **选择题判题**：通过 `AI_TEXT_PROVIDER` 判定（支持 AI 判题或设 `mock` 做大小写不敏感的本地极速比对）
 - **填空题视觉 AI 判题**：选手上传答案图片，走 `AI_BLANK_PROVIDER`（默认自动复用 `AI_VISION_PROVIDER`，如 `glm` / `doubao`），同时附带原题图片（若有）、标准答案与可选评分要点，以最终答案为准判定数学等价性
-- **大题视觉 AI 判题**：若管理员上传了原题图片，系统会**同时发送「题目原题图片」与「学生解答图片」**，结合评分要点综合评判解题思路、关键步骤与最终结论
-- **推理模型兼容与容错**：支持自定义 `*_REASONING_EFFORT`；对 GLM 推理/新版模型自动默认 `low` 档加速，若接口不支持扩展参数返回 `400` 会自动记忆并降级重试；解析时自动剥离 `<think>...</think>`，并兼容 LaTeX 未转义反斜杠的宽松 JSON 提取与兜底解析
+- **大题视觉 AI 判题**：若管理员上传了原题图片或标准答案图片，系统会**按序发送「题目原题」→「标准答案/参考解答」→「学生解答（可多张）」**，逐行审查每步逻辑与数学依据（凭空假设、无依据化简、漏用条件或关键跳步一律判 WA，允许合理跳步）
+- **推理模型兼容与容错**：支持自定义 `*_REASONING_EFFORT`；对 GLM 推理/新版模型自动默认中档 `mid`（普通模型对应 `medium`，GLM-5.3+ 三档模型自动映射为中档 `high`），若接口不支持扩展参数返回 `400` 会自动记忆并降级重试；解析时自动剥离 `<think>...</think>`，并兼容 LaTeX 未转义反斜杠的宽松 JSON 提取与兜底解析
 
 ---
 
@@ -186,7 +186,7 @@ cpolar http 3000
 4. **作答与提交**：
    - 在「题目」标签页点击题目卡片打开弹窗查看题面图片。
    - **选择题**：在输入框填入选项字母后点击「提交」。
-   - **填空题 / 大题**：点击上传或手机直接调用相机拍摄答案/解答过程（前端会自动压缩后再上传）。
+   - **填空题 / 大题**：支持从相册/本地文件多选上传、直接粘贴图片（`Ctrl+V` / `Cmd+V` 或长按粘贴区）、拖拽图片，以及平板/手机端拍照上传；单次最多可提交多张图片（前端会自动压缩后再上传）。
 5. **查看记录与榜单**：
    - 在「提交记录」查看提交时间与 `判题中` / `AC` / `WA` / `判题异常` 状态（赛时隐藏判题理由）。
    - 在「排行榜」查看实时排名、一血标记与各题通过情况，也可直接点击表头题号打开对应题目。
@@ -239,7 +239,7 @@ flowchart TD
 | `GLM_MODEL` | `glm-4v-flash` | 智谱 GLM 模型名 |
 | `DOUBAO_API_KEY` | — | 火山方舟豆包 Key（https://console.volcengine.com/ark） |
 | `DOUBAO_MODEL` | `doubao-1-5-vision-pro-32k-250115` | 豆包视觉模型名（或接入点 ID） |
-| `*_REASONING_EFFORT` | 留空 / `low` / `medium` / `high` / `off` | 分别对应 `DEEPSEEK_REASONING_EFFORT`、`GLM_REASONING_EFFORT`、`DOUBAO_REASONING_EFFORT`；未设置时对 GLM 推理/新版本模型自动下发 `low` 加速，遇到 400 自动降级重试 |
+| `*_REASONING_EFFORT` | 留空 / `low` / `mid` / `medium` / `high` / `max` / `off` | 分别对应 `DEEPSEEK_REASONING_EFFORT`、`GLM_REASONING_EFFORT`、`DOUBAO_REASONING_EFFORT`；未设置时对 GLM 推理/新版本模型默认下发中档 `mid`（GLM-5.3+ 自动映射为中档 `high`），遇到 400 自动降级重试 |
 
 > **重要提示**：
 > - **DeepSeek 官方 API 不支持图片输入**，填空题与大题均需图片识别，请配置 `GLM_API_KEY` 或 `DOUBAO_API_KEY`。

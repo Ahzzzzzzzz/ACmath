@@ -2,12 +2,24 @@
 const config = require('../config');
 
 function buildExtra(name, cfg) {
-  const effort = (cfg && cfg.reasoningEffort || '').trim().toLowerCase();
-  if (effort === 'off' || effort === 'none' || effort === 'false') return null;
-  if (effort) return { reasoning_effort: effort };
-  // 仅对已知支持思考/推理档位的 GLM 模型默认降档加速，避免 glm-4v-flash 等非推理模型报 400
-  if (name === 'glm' && /(?:thinking|z1|4\.[5-9]|glm-5)/i.test((cfg && cfg.model) || '')) {
-    return { reasoning_effort: 'low' };
+  const raw = (cfg && cfg.reasoningEffort || '').trim().toLowerCase();
+  if (raw === 'off' || raw === 'none' || raw === 'false') return null;
+  const model = (cfg && cfg.model) || '';
+  const isGlm53Plus = name === 'glm' && /glm-5\.[3-9]/i.test(model);
+  const isGlmReasoning = name === 'glm' && /(?:thinking|z1|4\.[5-9]|glm-5)/i.test(model);
+
+  const normalizeEffort = val => {
+    if (val === 'mid' || val === 'medium') {
+      // GLM-5.3 / 5.4 系列原生仅支持 low / high / max 三档，其中 high 为中档；其余推理模型对应 medium
+      return isGlm53Plus ? 'high' : 'medium';
+    }
+    return val;
+  };
+
+  if (raw) return { reasoning_effort: normalizeEffort(raw) };
+  // 对已知支持思考/推理档位的 GLM 模型默认设为中档（mid），避免 glm-4v-flash 等非推理模型报 400
+  if (isGlmReasoning) {
+    return { reasoning_effort: normalizeEffort('mid') };
   }
   return null;
 }

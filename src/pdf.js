@@ -4,6 +4,7 @@ const path = require('path');
 const PDFDocument = require('pdfkit');
 const config = require('./config');
 const db = require('./db');
+const { parseAnswerImages } = require('./images');
 
 // 中文字体：优先使用黑体（标准 TTF），其次微软雅黑/宋体
 const FONT_CANDIDATES = [
@@ -85,9 +86,11 @@ function renderUserReport(doc, userId) {
       writeLine(`提交内容：${s.answer_text}`, 10, '#333', { lineGap: 2 });
       doc.y += 2;
     }
-    if (s.answer_image) {
-      const img = path.join(config.submissionDir, s.answer_image);
-      if (fs.existsSync(img)) {
+    const imgFiles = parseAnswerImages(s);
+    if (imgFiles.length) {
+      imgFiles.forEach((fname, idx) => {
+        const img = path.join(config.submissionDir, fname);
+        if (!fs.existsSync(img)) return;
         try {
           const opened = doc.openImage(img);
           const maxW = Math.min(430, contentWidth);
@@ -95,18 +98,23 @@ function renderUserReport(doc, userId) {
           const scale = Math.min(maxW / opened.width, maxH / opened.height, 1);
           const drawW = Math.max(1, opened.width * scale);
           const drawH = Math.max(1, opened.height * scale);
+          const captionNeed = imgFiles.length > 1 ? 16 : 0;
           doc.y += 4;
-          // 精确检测图片高度是否超出当前页可用底部，超出先换页再绘
-          ensureSpace(drawH + 14);
+          // 精确检测图片（含多图序号）高度是否超出当前页可用底部，超出先换页再绘
+          ensureSpace(captionNeed + drawH + 14);
+          if (imgFiles.length > 1) {
+            writeLine(`图片 ${idx + 1} / ${imgFiles.length}`, 9, '#666');
+            doc.y += 2;
+          }
           const imgY = doc.y;
           doc.image(img, MARGIN, imgY, { width: drawW, height: drawH });
           // 显式推进光标至图片正下方，彻底避免后续文字/分隔线与图片重叠
           doc.x = MARGIN;
           doc.y = imgY + drawH + 10;
         } catch {
-          writeLine('（图片无法嵌入）', 10, '#888');
+          writeLine(`（图片${imgFiles.length > 1 ? ` ${idx + 1}` : ''}无法嵌入）`, 10, '#888');
         }
-      }
+      });
     }
     doc.y += 4;
     if (doc.y + 18 <= pageBottom()) {

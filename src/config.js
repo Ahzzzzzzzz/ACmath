@@ -6,11 +6,12 @@ const crypto = require('crypto');
 const ROOT = path.join(__dirname, '..');
 try { process.loadEnvFile(path.join(ROOT, '.env')); } catch { /* 无 .env 时使用默认值 */ }
 
-const DATA_DIR = path.join(ROOT, 'data');
-const UPLOAD_DIR = path.join(ROOT, 'uploads');
+const DATA_DIR = process.env.ACMATH_DATA_DIR ? path.resolve(process.env.ACMATH_DATA_DIR) : path.join(ROOT, 'data');
+const UPLOAD_DIR = process.env.ACMATH_UPLOAD_DIR ? path.resolve(process.env.ACMATH_UPLOAD_DIR) : path.join(ROOT, 'uploads');
 const STATEMENT_DIR = path.join(UPLOAD_DIR, 'statements');
+const ANSWER_DIR = path.join(UPLOAD_DIR, 'answers');
 const SUBMISSION_DIR = path.join(UPLOAD_DIR, 'submissions');
-for (const dir of [DATA_DIR, STATEMENT_DIR, SUBMISSION_DIR]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of [DATA_DIR, STATEMENT_DIR, ANSWER_DIR, SUBMISSION_DIR]) fs.mkdirSync(dir, { recursive: true });
 
 // 会话签名密钥：持久化保存，服务重启后登录状态不失效
 const SECRET_FILE = path.join(DATA_DIR, 'secret.key');
@@ -42,8 +43,10 @@ module.exports = {
   dataDir: DATA_DIR,
   uploadDir: UPLOAD_DIR,
   statementDir: STATEMENT_DIR,
+  answerDir: ANSWER_DIR,
   submissionDir: SUBMISSION_DIR,
   dbFile: path.join(DATA_DIR, 'acmath.db'),
+  maxSubmissionImages: Math.min(Math.max(parseInt(process.env.MAX_SUBMISSION_IMAGES || '6', 10) || 6, 1), 12),
   ai: {
     textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
     blankProvider: (process.env.AI_BLANK_PROVIDER || 'auto').toLowerCase(),

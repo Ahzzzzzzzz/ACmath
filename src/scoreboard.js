@@ -57,15 +57,15 @@ function computeScoreboard(contestId, now = Date.now()) {
         penalty += min;
         lastAc = Math.max(lastAc, ac.submit_time);
         per[p.id] = {
-          solved: true, wrongs, pending: 0,
+          solved: true, wrongs, pending: 0, attempts: ps.length,
           time: fmtTime(min), rawTime: fmtTime(base), rawMin: Math.floor(base),
           acTime: ac.submit_time
         };
       } else {
-        per[p.id] = { solved: false, wrongs, pending };
+        per[p.id] = { solved: false, wrongs, pending, attempts: ps.length };
       }
     }
-    return { userId: u.id, username: u.username, solved, penalty, lastAc, per };
+    return { userId: u.id, username: u.username, solved, penalty, lastAc, totalSubs: mine.length, per };
   });
 
   rows.sort((a, b) =>

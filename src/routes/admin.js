@@ -12,18 +12,23 @@ const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../sc
 const { judgeSubmission } = require('../judge');
 const { buildUserReport, buildUserReportBuffer } = require('../pdf');
 const { createZip } = require('../zip');
+const { SAFE_FILENAME_RE, parseAnswerImages, normalizeSubmission, collectSubmissionImages } = require('../images');
 
 const router = express.Router();
 router.use(requireAdmin);
 
-// 题面图片存储
-const statementUpload = multer({
+// 题面图片与标准答案图片存储
+const problemUpload = multer({
   storage: multer.diskStorage({
-    destination: (req, file, cb) => cb(null, config.statementDir),
-    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.jpg`)
+    destination: (req, file, cb) => cb(null, file.fieldname === 'answer_image' ? config.answerDir : config.statementDir),
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`)
   }),
   limits: { fileSize: 20 * 1024 * 1024 }
 });
+const problemFilesMiddleware = problemUpload.fields([
+  { name: 'statement_image', maxCount: 1 },
+  { name: 'answer_image', maxCount: 1 }
+]);
 
 // 随机密码字符集：数字 + 大小写字母（去掉易混淆的 0O1lI）
 const ALNUM = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
@@ -239,12 +244,15 @@ router.put('/contests/:id', (req, res) => {
 router.delete('/contests/:id', (req, res) => {
   const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!c) return res.status(404).json({ error: '比赛不存在' });
-  const imgs = db.prepare('SELECT statement_image FROM problems WHERE contest_id = ?').all(c.id)
-    .map(p => p.statement_image).filter(Boolean);
-  const subImgs = db.prepare('SELECT answer_image FROM submissions WHERE contest_id = ?').all(c.id)
-    .map(s => s.answer_image).filter(Boolean);
+  const probRows = db.prepare('SELECT statement_image, answer_image FROM problems WHERE contest_id = ?').all(c.id);
+  const imgs = probRows.map(p => p.statement_image).filter(Boolean);
+  const ansImgs = probRows.map(p => p.answer_image).filter(Boolean);
+  const subImgs = collectSubmissionImages(
+    db.prepare('SELECT answer_image, answer_images FROM submissions WHERE contest_id = ?').all(c.id)
+  );
   db.prepare('DELETE FROM contests WHERE id = ?').run(c.id);
   for (const f of imgs) fs.rm(path.join(config.statementDir, f), { force: true }, () => {});
+  for (const f of ansImgs) fs.rm(path.join(config.answerDir, f), { force: true }, () => {});
   for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
   res.json({ ok: true });
 });
@@ -257,39 +265,67 @@ router.get('/problems', (req, res) => {
   res.json(db.prepare('SELECT * FROM problems WHERE contest_id = ? ORDER BY sort_order, id').all(cid));
 });
 
-router.post('/problems', statementUpload.single('statement_image'), (req, res) => {
-  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
+// 标准答案图片（仅有效管理员可见，防止向选手泄露标准答案）
+router.get('/files/answers/:file', (req, res) => {
+  const filename = req.params.file;
+  if (!SAFE_FILENAME_RE.test(filename)) return res.status(404).send('not found');
+  const p = db.prepare('SELECT id FROM problems WHERE answer_image = ?').get(filename);
+  if (!p) return res.status(404).send('not found');
+  res.sendFile(path.join(config.answerDir, filename));
+});
+
+router.post('/problems', problemFilesMiddleware, (req, res) => {
+  const stmtFile = req.files && req.files.statement_image && req.files.statement_image[0];
+  const ansFile = req.files && req.files.answer_image && req.files.answer_image[0];
+  const dropFiles = () => {
+    if (stmtFile && stmtFile.path) fs.rm(stmtFile.path, { force: true }, () => {});
+    if (ansFile && ansFile.path) fs.rm(ansFile.path, { force: true }, () => {});
+  };
   const cid = parseInt(req.body && req.body.contest_id, 10);
   const type = req.body && req.body.type;
-  if (!cid || !['choice', 'blank', 'proof'].includes(type)) { dropFile(); return res.status(400).json({ error: '参数错误' }); }
+  if (!cid || !['choice', 'blank', 'proof'].includes(type)) { dropFiles(); return res.status(400).json({ error: '参数错误' }); }
   const contest = db.prepare('SELECT id FROM contests WHERE id = ?').get(cid);
-  if (!contest) { dropFile(); return res.status(404).json({ error: '比赛不存在' }); }
+  if (!contest) { dropFiles(); return res.status(404).json({ error: '比赛不存在' }); }
   const used = new Set(db.prepare('SELECT letter FROM problems WHERE contest_id = ?').all(cid).map(r => r.letter));
   let letter = 'A';
   while (used.has(letter)) letter = String.fromCharCode(letter.charCodeAt(0) + 1);
-  if (letter.charCodeAt(0) > 90) { dropFile(); return res.status(400).json({ error: '题目数量超过 26 道' }); }
+  if (letter.charCodeAt(0) > 90) { dropFiles(); return res.status(400).json({ error: '题目数量超过 26 道' }); }
+
+  let answerImage = null;
+  if (type === 'blank' || type === 'proof') {
+    if (ansFile) answerImage = path.basename(ansFile.path);
+  } else if (ansFile && ansFile.path) {
+    fs.rm(ansFile.path, { force: true }, () => {});
+  }
+
   const info = db.prepare(`
-    INSERT INTO problems (contest_id, letter, title, type, statement_image, answer_text, rubric, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO problems (contest_id, letter, title, type, statement_image, answer_text, answer_image, rubric, sort_order)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     cid, letter,
     String((req.body && req.body.title) || '').trim(),
     type,
-    req.file ? path.basename(req.file.path) : null,
+    stmtFile ? path.basename(stmtFile.path) : null,
     String((req.body && req.body.answer_text) || '').trim() || null,
+    answerImage,
     String((req.body && req.body.rubric) || '').trim() || null,
     parseInt(req.body && req.body.sort_order, 10) || 0
   );
   broadcastScoreboard(cid, req.app.get('io'));
-  res.json({ id: Number(info.lastInsertRowid), letter });
+  res.json({ id: Number(info.lastInsertRowid), letter, answer_image: answerImage });
 });
 
-router.put('/problems/:id', statementUpload.single('statement_image'), (req, res) => {
-  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
+router.put('/problems/:id', problemFilesMiddleware, (req, res) => {
+  const stmtFile = req.files && req.files.statement_image && req.files.statement_image[0];
+  const ansFile = req.files && req.files.answer_image && req.files.answer_image[0];
+  const dropFiles = () => {
+    if (stmtFile && stmtFile.path) fs.rm(stmtFile.path, { force: true }, () => {});
+    if (ansFile && ansFile.path) fs.rm(ansFile.path, { force: true }, () => {});
+  };
   const p = db.prepare('SELECT * FROM problems WHERE id = ?').get(parseInt(req.params.id, 10));
-  if (!p) { dropFile(); return res.status(404).json({ error: '题目不存在' }); }
+  if (!p) { dropFiles(); return res.status(404).json({ error: '题目不存在' }); }
   const type = req.body && req.body.type ? req.body.type : p.type;
-  if (!['choice', 'blank', 'proof'].includes(type)) { dropFile(); return res.status(400).json({ error: '题目类型错误' }); }
+  if (!['choice', 'blank', 'proof'].includes(type)) { dropFiles(); return res.status(400).json({ error: '题目类型错误' }); }
   const fields = {
     title: req.body && req.body.title != null ? String(req.body.title).trim() : p.title,
     type,
@@ -298,9 +334,23 @@ router.put('/problems/:id', statementUpload.single('statement_image'), (req, res
   };
   db.prepare('UPDATE problems SET title = ?, type = ?, answer_text = ?, rubric = ? WHERE id = ?')
     .run(fields.title, fields.type, fields.answer_text, fields.rubric, p.id);
-  if (req.file) {
-    db.prepare('UPDATE problems SET statement_image = ? WHERE id = ?').run(path.basename(req.file.path), p.id);
+  if (stmtFile) {
+    db.prepare('UPDATE problems SET statement_image = ? WHERE id = ?').run(path.basename(stmtFile.path), p.id);
     if (p.statement_image) fs.rm(path.join(config.statementDir, p.statement_image), { force: true }, () => {});
+  }
+  const clearAnsImg = req.body && (req.body.clear_answer_image === '1' || req.body.clear_answer_image === true || req.body.clear_answer_image === 'true');
+  if (type === 'choice') {
+    if (ansFile && ansFile.path) fs.rm(ansFile.path, { force: true }, () => {});
+    if (p.answer_image) {
+      db.prepare('UPDATE problems SET answer_image = NULL WHERE id = ?').run(p.id);
+      fs.rm(path.join(config.answerDir, p.answer_image), { force: true }, () => {});
+    }
+  } else if (ansFile) {
+    db.prepare('UPDATE problems SET answer_image = ? WHERE id = ?').run(path.basename(ansFile.path), p.id);
+    if (p.answer_image) fs.rm(path.join(config.answerDir, p.answer_image), { force: true }, () => {});
+  } else if (clearAnsImg && p.answer_image) {
+    db.prepare('UPDATE problems SET answer_image = NULL WHERE id = ?').run(p.id);
+    fs.rm(path.join(config.answerDir, p.answer_image), { force: true }, () => {});
   }
   broadcastScoreboard(p.contest_id, req.app.get('io'));
   res.json({ ok: true });
@@ -309,10 +359,12 @@ router.put('/problems/:id', statementUpload.single('statement_image'), (req, res
 router.delete('/problems/:id', (req, res) => {
   const p = db.prepare('SELECT * FROM problems WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!p) return res.status(404).json({ error: '题目不存在' });
-  const subImgs = db.prepare('SELECT answer_image FROM submissions WHERE problem_id = ?').all(p.id)
-    .map(s => s.answer_image).filter(Boolean);
+  const subImgs = collectSubmissionImages(
+    db.prepare('SELECT answer_image, answer_images FROM submissions WHERE problem_id = ?').all(p.id)
+  );
   db.prepare('DELETE FROM problems WHERE id = ?').run(p.id);
   if (p.statement_image) fs.rm(path.join(config.statementDir, p.statement_image), { force: true }, () => {});
+  if (p.answer_image) fs.rm(path.join(config.answerDir, p.answer_image), { force: true }, () => {});
   for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
   broadcastScoreboard(p.contest_id, req.app.get('io'));
   res.json({ ok: true });
@@ -355,8 +407,9 @@ router.post('/users/generate', (req, res) => {
 router.delete('/users/:id', (req, res) => {
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!u) return res.status(404).json({ error: '选手不存在' });
-  const subImgs = db.prepare('SELECT answer_image FROM submissions WHERE user_id = ?').all(u.id)
-    .map(s => s.answer_image).filter(Boolean);
+  const subImgs = collectSubmissionImages(
+    db.prepare('SELECT answer_image, answer_images FROM submissions WHERE user_id = ?').all(u.id)
+  );
   db.prepare('DELETE FROM users WHERE id = ?').run(u.id);
   for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
   broadcastScoreboard(u.contest_id, req.app.get('io'));
@@ -387,7 +440,7 @@ router.get('/submissions', (req, res) => {
   if (problem_id) { sql += ' AND s.problem_id = ?'; args.push(parseInt(problem_id, 10)); }
   if (user_id) { sql += ' AND s.user_id = ?'; args.push(parseInt(user_id, 10)); }
   sql += ' ORDER BY s.submit_time DESC, s.id DESC LIMIT 500';
-  res.json(db.prepare(sql).all(...args));
+  res.json(db.prepare(sql).all(...args).map(normalizeSubmission));
 });
 
 // 手动判定（覆盖 AI 结果）
@@ -401,7 +454,7 @@ router.post('/submissions/:id/judge', (req, res) => {
     .run(verdict, reason, Date.now(), sub.id);
   const io = req.app.get('io');
   io.to(`contest:${sub.contest_id}`).emit('judged', { id: sub.id, user_id: sub.user_id, problem_id: sub.problem_id, verdict });
-  io.to('admin').emit('submission-updated', db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id));
+  io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id)));
   broadcastScoreboard(sub.contest_id, io);
   res.json({ ok: true });
 });
@@ -412,13 +465,14 @@ router.post('/submissions/:id/rejudge', (req, res) => {
   if (!sub) return res.status(404).json({ error: '提交不存在' });
   db.prepare(`UPDATE submissions SET verdict = 'pending', judge_reason = NULL, judged_time = NULL, judged_by = 'ai' WHERE id = ?`).run(sub.id);
   const io = req.app.get('io');
-  io.to('admin').emit('submission-updated', db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id));
+  io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id)));
   broadcastScoreboard(sub.contest_id, io);
   judgeSubmission(sub.id)
     .then(updated => {
       if (!updated) return;
-      io.to(`contest:${sub.contest_id}`).emit('judged', { id: updated.id, user_id: updated.user_id, problem_id: updated.problem_id, verdict: updated.verdict });
-      io.to('admin').emit('submission-updated', updated);
+      const norm = normalizeSubmission(updated);
+      io.to(`contest:${sub.contest_id}`).emit('judged', { id: norm.id, user_id: norm.user_id, problem_id: norm.problem_id, verdict: norm.verdict });
+      io.to('admin').emit('submission-updated', norm);
       broadcastScoreboard(sub.contest_id, io);
     })
     .catch(err => console.error('[judge] 重判失败：', err && err.message));
@@ -436,13 +490,14 @@ router.post('/submissions/rejudge-error', (req, res) => {
   const io = req.app.get('io');
   for (const r of rows) {
     db.prepare(`UPDATE submissions SET verdict = 'pending', judge_reason = NULL, judged_time = NULL, judged_by = 'ai' WHERE id = ?`).run(r.id);
-    io.to('admin').emit('submission-updated', db.prepare('SELECT * FROM submissions WHERE id = ?').get(r.id));
+    io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(r.id)));
     judgeSubmission(r.id)
       .then(updated => {
         if (!updated) return;
-        io.to(`contest:${updated.contest_id}`).emit('judged', { id: updated.id, user_id: updated.user_id, problem_id: updated.problem_id, verdict: updated.verdict });
-        io.to('admin').emit('submission-updated', updated);
-        broadcastScoreboard(updated.contest_id, io);
+        const norm = normalizeSubmission(updated);
+        io.to(`contest:${norm.contest_id}`).emit('judged', { id: norm.id, user_id: norm.user_id, problem_id: norm.problem_id, verdict: norm.verdict });
+        io.to('admin').emit('submission-updated', norm);
+        broadcastScoreboard(norm.contest_id, io);
       })
       .catch(() => {});
   }
@@ -455,7 +510,7 @@ router.delete('/submissions/:id', (req, res) => {
   const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!sub) return res.status(404).json({ error: '提交不存在' });
   db.prepare('DELETE FROM submissions WHERE id = ?').run(sub.id);
-  if (sub.answer_image) fs.rm(path.join(config.submissionDir, sub.answer_image), { force: true }, () => {});
+  for (const f of parseAnswerImages(sub)) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
   const io = req.app.get('io');
   io.to('admin').emit('submission-deleted', sub.id);
   broadcastScoreboard(sub.contest_id, io);

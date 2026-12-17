@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.0">
+  <link rel="stylesheet" href="css/style.css?v=0.6.3">
 </head>
 <body>
   <header class="topbar">
@@ -98,7 +98,14 @@
             <div><label>题面图片（可选）</label><input type="file" id="p-stmt" accept="image/*"></div>
           </div>
           <div class="form-row" id="p-answer-row">
-            <div class="grow-2"><label>标准答案（选择题填选项字母如 B；填空题填标准答案供 AI 视觉判题比对）</label><input type="text" id="p-answer"></div>
+            <div class="grow-2"><label>标准答案文本（选择题填选项字母如 B；填空题可填文本或上传下方标准答案图片）</label><input type="text" id="p-answer"></div>
+          </div>
+          <div class="form-row hidden" id="p-answer-img-row">
+            <div class="grow-2">
+              <label>标准答案 / 参考解答图片（可选，供填空题 / 大题 AI 视觉判题对照）</label>
+              <input type="file" id="p-ans-img" accept="image/*">
+              <img class="preview-img hidden" id="p-ans-preview" alt="标准答案图片预览">
+            </div>
           </div>
           <div class="form-row hidden" id="p-rubric-row">
             <div class="grow-2"><label>评分要点（可选，供填空题 / 大题 AI 判题参考）</label><textarea id="p-rubric" rows="2"></textarea></div>
@@ -241,7 +248,7 @@
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.6.0"></script>
-  <script src="js/admin.js?v=0.6.0"></script>
+  <script src="js/common.js?v=0.6.3"></script>
+  <script src="js/admin.js?v=0.6.3"></script>
 </body>
 </html>

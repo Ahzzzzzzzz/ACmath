@@ -78,9 +78,14 @@ function fileForm(problemId, filePath, field = 'image') {
   stmtForm.append('title', '证明题');
   stmtForm.append('rubric', '评分要点：步骤完整，结果正确');
   stmtForm.append('statement_image', new Blob([fs.readFileSync(FIXTURE_STMT)]), 'statement.jpg');
+  stmtForm.append('answer_image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'answer-key.jpg');
   r = await api('POST', '/api/admin/problems', stmtForm, admin, true);
-  ok(r.status === 200 && r.data.letter === 'B', '添加大题 B（含题面图片）');
+  ok(r.status === 200 && r.data.letter === 'B' && !!r.data.answer_image, '添加大题 B（含题面图片与标准答案图片）');
   const proofId = r.data.id;
+  const proofAnsImg = r.data.answer_image;
+  const adminAnsRes = await fetch(`${BASE}/api/admin/files/answers/${proofAnsImg}?token=${admin}`);
+  const noAuthAnsRes = await fetch(`${BASE}/api/admin/files/answers/${proofAnsImg}`);
+  ok(adminAnsRes.status === 200 && noAuthAnsRes.status === 401, '标准答案图片仅管理员可访问（未授权 401）');
 
   // 4. 生成 3 个选手密码
   r = await api('POST', '/api/admin/users/generate', { contest_id: cid, count: 3, length: 8 }, admin);
@@ -250,10 +255,14 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(r.status === 403, '进行中比赛拒绝免密公开进入');
   r = await api('GET', `/api/public/contests/${cid}/scoreboard`);
   ok(r.status === 403, '进行中比赛拒绝免密公开查看榜单');
+  r = await api('GET', `/api/public/contests/${cid}/submissions`);
+  ok(r.status === 403, '进行中比赛拒绝公开查看他人提交');
   r = await api('POST', `/api/contests/${cid}/export-pdf`, { password: pwd1 });
   ok(r.status === 403, '进行中比赛禁止凭密码导出 PDF');
   r = await api('GET', `/api/public/contests/${futureCid}`);
   ok(r.status === 403, '未开始比赛拒绝免密公开进入');
+  r = await api('GET', `/api/public/contests/${futureCid}/submissions`);
+  ok(r.status === 403, '未开始比赛拒绝公开查看他人提交');
 
   r = await api('GET', `/api/public/contests/${pastCid}`);
   ok(
@@ -289,9 +298,25 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(r.status === 200, '赛后密码导出 PDF 不影响选手已有登录会话');
 
   // 13.6 填空题图片提交与选择题大小写判题（mock 模式）
-  r = await api('POST', '/api/admin/problems', { contest_id: cid, type: 'blank', title: '填空题C', answer_text: '0.5', rubric: '数学等价即可' }, admin);
-  ok(r.status === 200 && r.data.letter === 'C', '添加填空题 C');
+  const blankForm = new FormData();
+  blankForm.append('contest_id', String(cid));
+  blankForm.append('type', 'blank');
+  blankForm.append('title', '填空题C');
+  blankForm.append('answer_text', '0.5');
+  blankForm.append('rubric', '数学等价即可');
+  blankForm.append('answer_image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'blank-key.jpg');
+  r = await api('POST', '/api/admin/problems', blankForm, admin, true);
+  ok(r.status === 200 && r.data.letter === 'C' && !!r.data.answer_image, '添加填空题 C（含标准答案图片）');
   const blankId = r.data.id;
+  const blankAnsImg = r.data.answer_image;
+  const contestantAnsRes = await fetch(`${BASE}/api/admin/files/answers/${blankAnsImg}?token=${t1}`);
+  ok(contestantAnsRes.status === 401, '选手无法访问标准答案图片接口');
+  r = await api('GET', '/api/contest', null, t1);
+  ok((r.data.problems || []).every(p => !('answer_image' in p)), '选手端题目接口不泄露标准答案图片字段');
+  r = await api('PUT', `/api/admin/problems/${blankId}`, { clear_answer_image: true }, admin);
+  ok(r.status === 200, '管理员可清除题目标准答案图片');
+  const clearedAnsRes = await fetch(`${BASE}/api/admin/files/answers/${blankAnsImg}?token=${admin}`);
+  ok(clearedAnsRes.status === 404, '清除后的标准答案图片不再可访问');
   r = await api('POST', '/api/submissions', { problem_id: blankId, answer_text: '0.5' }, t1);
   ok(r.status === 400 && /图片/.test(r.data.error), '填空题纯文本提交被拒绝（必须上传图片）');
   r = await api('POST', '/api/submissions', fileForm(blankId, FIXTURE_ANSWER), t1, true);
@@ -306,6 +331,53 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(blankOwnImg.status === 200 && blankOtherImg.status === 403, '填空题提交图片权限隔离正确（本人可看，他人 403）');
   r = await api('GET', `/api/admin/submissions?contest_id=${cid}&problem_id=${choiceId}`, null, admin);
   ok((r.data || []).some(s => s.answer_text === 'b' && s.verdict === 'AC'), '选择题本地比对忽略大小写（b 判 AC）');
+
+  // 13.7 单次多图提交、权限隔离、超限校验、PDF 导出与删除清理
+  console.log('[8.7] 多图提交与权限隔离');
+  const multiForm = new FormData();
+  multiForm.append('problem_id', String(proofId));
+  multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'page1.jpg');
+  multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_STMT)]), 'page2.jpg');
+  multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'page3.jpg');
+  r = await api('POST', '/api/submissions', multiForm, t3b, true);
+  ok(r.status === 200 && r.data.id && r.data.image_count === 3, '单次上传 3 张图片提交成功');
+  const multiSubId = r.data.id;
+  await new Promise(res => setTimeout(res, 1200));
+
+  r = await api('GET', '/api/submissions/mine', null, t3b);
+  const myMulti = (r.data || []).find(s => s.id === multiSubId);
+  ok(
+    myMulti && Array.isArray(myMulti.answer_images) && myMulti.answer_images.length === 3 &&
+    myMulti.answer_image === myMulti.answer_images[0] && myMulti.verdict === 'AC',
+    '选手端提交记录返回完整 answer_images 数组且完成判题'
+  );
+  const mOwn2 = await fetch(`${BASE}/api/files/submissions/${myMulti.answer_images[1]}?token=${t3b}`);
+  const mOwn3 = await fetch(`${BASE}/api/files/submissions/${myMulti.answer_images[2]}?token=${t3b}`);
+  const mOther2 = await fetch(`${BASE}/api/files/submissions/${myMulti.answer_images[1]}?token=${t1}`);
+  const mAdmin3 = await fetch(`${BASE}/api/files/submissions/${myMulti.answer_images[2]}?token=${admin}`);
+  ok(mOwn2.status === 200 && mOwn3.status === 200 && mAdmin3.status === 200 && mOther2.status === 403, '多图提交中第 2/3 张图片权限隔离正确');
+
+  // 超过单次最大张数限制（默认 6 张）应被拒绝
+  const tooManyForm = new FormData();
+  tooManyForm.append('problem_id', String(proofId));
+  for (let i = 0; i < 7; i++) {
+    tooManyForm.append('image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), `over-${i}.jpg`);
+  }
+  r = await api('POST', '/api/submissions', tooManyForm, t3b, true);
+  ok(r.status === 400 && /最多上传/.test(r.data.error), '超出单次最大图片张数时被拒绝');
+
+  // 含多图提交的 PDF 报告导出正常
+  r = await api('GET', `/api/admin/users?contest_id=${cid}`, null, admin);
+  const u3Row = (r.data || []).find(u => u.username === U3);
+  const multiPdf = await fetch(`${BASE}/api/admin/export/${u3Row.id}/report.pdf?token=${admin}`);
+  const multiPdfBuf = Buffer.from(await multiPdf.arrayBuffer());
+  ok(multiPdf.status === 200 && multiPdfBuf.length > 500 && multiPdfBuf.subarray(0, 4).toString() === '%PDF', '含多图提交的 PDF 报告导出成功');
+
+  // 删除多图提交后，该提交全部图片均不再可访问
+  r = await api('DELETE', `/api/admin/submissions/${multiSubId}`, null, admin);
+  ok(r.status === 200, '管理员删除多图提交');
+  const mDel2 = await fetch(`${BASE}/api/files/submissions/${myMulti.answer_images[1]}?token=${admin}`);
+  ok(mDel2.status === 404, '删除多图提交后其第 2 张图片不再可访问');
 
   // 14. 次管理员生成、登录、权限与删除失效
   console.log('[9] 次管理员全流程');
@@ -348,7 +420,8 @@ function fileForm(problemId, filePath, field = 'image') {
   r = await api('POST', `/api/admin/submissions/${r.data[0].id}/judge`, { verdict: 'AC', reason: '次管理员手动判定' }, subToken);
   ok(r.status === 200, '次管理员可手动判题');
   const subStmtRes = await fetch(`${BASE}/api/files/statements/${stmtFile}?token=${subToken}`);
-  ok(subStmtRes.status === 200, '次管理员可查看题面图片');
+  const subAnsRes = await fetch(`${BASE}/api/admin/files/answers/${proofAnsImg}?token=${subToken}`);
+  ok(subStmtRes.status === 200 && subAnsRes.status === 200, '次管理员可查看题面图片与标准答案图片');
   const subPdfRes = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${subToken}`);
   ok(subPdfRes.status === 200, '次管理员可导出选手报告 PDF');
   r = await api('DELETE', `/api/admin/contests/${subCid}`, null, subToken);
@@ -381,6 +454,27 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(r.status === 200 && r.data.admin_type === 'sub', '未删除的另一条次管理员密码仍可正常登录');
   r = await api('DELETE', `/api/admin/sub-admins/${sa2.id}`, null, admin);
   ok(r.status === 200, '清理第二条测试次管理员密码');
+
+  // 14.5 赛后公开查看所有人提交与图片（无需登录，支持按选手/题目筛选）
+  console.log('[9.5] 赛后公开查看他人提交');
+  r = await api('PUT', `/api/admin/contests/${cid}`, { start_time: now - 3600000, end_time: now - 1000 }, admin);
+  ok(r.status === 200, '将测试赛调整为已结束状态');
+  r = await api('GET', `/api/public/contests/${cid}/submissions`);
+  ok(
+    r.status === 200 && Array.isArray(r.data) && r.data.length >= 5 &&
+    r.data.every(s => !('password' in s) && Array.isArray(s.answer_images)),
+    '已结束比赛免密公开查看本场全部提交成功且不泄露密码'
+  );
+  r = await api('GET', `/api/public/contests/${cid}/submissions?user_id=${rowA.userId}&problem_id=${choiceId}`);
+  ok(
+    r.status === 200 && Array.isArray(r.data) && r.data.length === 2 &&
+    r.data.every(s => s.user_id === rowA.userId && s.problem_id === choiceId) &&
+    r.data[0].submit_time <= r.data[1].submit_time,
+    '赛后按选手与题目筛选他人提交成功（按时间先后排列）'
+  );
+  const pubSubImgNoToken = await fetch(`${BASE}/api/files/submissions/${imgSub.answer_image}`);
+  const pubSubImgOtherUser = await fetch(`${BASE}/api/files/submissions/${imgSub.answer_image}?token=${t2}`);
+  ok(pubSubImgNoToken.status === 200 && pubSubImgOtherUser.status === 200, '赛后任何人均无需授权即可查看他人提交图片');
 
   // 清理：删除测试赛（验证级联删除）
   r = await api('DELETE', `/api/admin/contests/${futureCid}`, null, admin);

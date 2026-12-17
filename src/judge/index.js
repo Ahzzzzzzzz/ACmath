@@ -4,6 +4,7 @@ const path = require('path');
 const db = require('../db');
 const config = require('../config');
 const { pickProvider, chatCompletion } = require('./providers');
+const { parseAnswerImages } = require('../images');
 
 const SYSTEM = '你是一位严谨的考研数学阅卷老师。请严格按要求只输出一个合法 JSON 对象，不要输出任何其他内容。';
 
@@ -40,14 +41,21 @@ function buildTextMessages(problem, answerText) {
   ];
 }
 
-function buildBlankMessages(problem, answerText, statementDataUrl) {
+function buildBlankMessages(problem, answerText, statementDataUrl, refAnswerDataUrl) {
+  const attached = [];
+  if (statementDataUrl) attached.push('【题目原题】');
+  if (refAnswerDataUrl) attached.push('【标准答案图片】');
+  const lead = attached.length
+    ? `下面附带${attached.join('与')}。请结合原题、标准答案与评分要点，判定学生的考研数学填空题答案是否正确。`
+    : `请判定下面这道考研数学填空题的学生答案是否正确。`;
+  const stdLine = problem.answer_text
+    ? `标准答案：${problem.answer_text}${refAnswerDataUrl ? '（另附标准答案图片）' : ''}`
+    : (refAnswerDataUrl ? `标准答案：见所附【标准答案图片】` : `标准答案：（未设置，请结合原题自行推导后判定）`);
   const text = [
-    statementDataUrl
-      ? `下面附带【题目原题】图片。请结合原题、标准答案与评分要点，判定学生的考研数学填空题答案是否正确。`
-      : `请判定下面这道考研数学填空题的学生答案是否正确。`,
+    lead,
     `题目：${problem.title || '（无标题）'}`,
     `类型：填空题`,
-    `标准答案：${problem.answer_text || '（未设置，请结合原题自行推导后判定）'}`,
+    stdLine,
     ...(problem.rubric ? [`评分要点：${problem.rubric}`] : []),
     `学生答案：${answerText}`,
     `判题规则：`,
@@ -57,16 +65,13 @@ function buildBlankMessages(problem, answerText, statementDataUrl) {
     `4. 只输出合法 JSON：{"verdict":"AC"或"WA","reason":"一句话简短理由，WA 时简要指出错误，避免未转义反斜杠"}`
   ].join('\n');
 
-  if (statementDataUrl) {
+  if (statementDataUrl || refAnswerDataUrl) {
+    const content = [{ type: 'text', text }];
+    if (statementDataUrl) content.push({ type: 'image_url', image_url: { url: statementDataUrl } });
+    if (refAnswerDataUrl) content.push({ type: 'image_url', image_url: { url: refAnswerDataUrl } });
     return [
       { role: 'system', content: SYSTEM },
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text },
-          { type: 'image_url', image_url: { url: statementDataUrl } }
-        ]
-      }
+      { role: 'user', content }
     ];
   }
   return [
@@ -75,17 +80,39 @@ function buildBlankMessages(problem, answerText, statementDataUrl) {
   ];
 }
 
-function buildBlankVisionMessages(problem, answerDataUrl, statementDataUrl) {
+function describeVisionImages(statementDataUrl, refAnswerDataUrl, studentCount, studentRole) {
+  const total = (statementDataUrl ? 1 : 0) + (refAnswerDataUrl ? 1 : 0) + studentCount;
+  if (total === 1 && !statementDataUrl && !refAnswerDataUrl) return null;
+  const parts = [];
+  let idx = 1;
+  if (statementDataUrl) parts.push(`第 ${idx++} 张图片是【题目原题】`);
+  if (refAnswerDataUrl) parts.push(`第 ${idx++} 张图片是【标准答案 / 参考解答】`);
+  if (studentCount === 1) {
+    parts.push(`第 ${idx++} 张图片是【${studentRole}】`);
+  } else {
+    parts.push(`第 ${idx} 至第 ${idx + studentCount - 1} 张图片按顺序组成【${studentRole}】`);
+  }
+  return `下面共有 ${total} 张图片：${parts.join('；')}。`;
+}
+
+function buildBlankVisionMessages(problem, answerDataUrls, statementDataUrl, refAnswerDataUrl) {
+  const urls = Array.isArray(answerDataUrls) ? answerDataUrls.filter(Boolean) : (answerDataUrls ? [answerDataUrls] : []);
+  const multi = urls.length > 1;
+  const imgDesc = describeVisionImages(statementDataUrl, refAnswerDataUrl, urls.length, '学生的填空题作答图片');
+  const lead = imgDesc
+    ? `${imgDesc}请综合识别图片中学生的最终答案，结合题目原题、标准答案与评分要点判定是否正确。`
+    : `请识别下面这张考研数学填空题作答图片中学生的最终答案，并结合标准答案判定是否正确。`;
+  const stdLine = problem.answer_text
+    ? `标准答案：${problem.answer_text}${refAnswerDataUrl ? '（另附标准答案图片，请对照比对）' : ''}`
+    : (refAnswerDataUrl ? `标准答案：见所附【标准答案 / 参考解答】图片` : `标准答案：（未设置，请结合原题自行推导后判定）`);
   const content = [
     {
       type: 'text',
       text: [
-        statementDataUrl
-          ? `下面共有两张图片：第一张图片是【题目原题】，第二张图片是【学生的填空题作答图片】。请结合题目原题、标准答案与评分要点，识别图片中学生的最终答案并判定是否正确。`
-          : `请识别下面这张考研数学填空题作答图片中学生的最终答案，并结合标准答案判定是否正确。`,
+        lead,
         `题目：${problem.title || '（无标题）'}`,
-        `类型：填空题（图片提交）`,
-        `标准答案：${problem.answer_text || '（未设置，请结合原题自行推导后判定）'}`,
+        `类型：填空题（图片提交${multi ? `，共 ${urls.length} 张` : ''}）`,
+        stdLine,
         ...(problem.rubric ? [`评分要点：${problem.rubric}`] : []),
         `判题规则：`,
         `1. 填空题以学生的最终答案为准，不要求书写完整证明或推导过程；若图片中含草稿过程，请以最终结论/答案为准；`,
@@ -98,34 +125,50 @@ function buildBlankVisionMessages(problem, answerDataUrl, statementDataUrl) {
   if (statementDataUrl) {
     content.push({ type: 'image_url', image_url: { url: statementDataUrl } });
   }
-  content.push({ type: 'image_url', image_url: { url: answerDataUrl } });
+  if (refAnswerDataUrl) {
+    content.push({ type: 'image_url', image_url: { url: refAnswerDataUrl } });
+  }
+  for (const url of urls) {
+    content.push({ type: 'image_url', image_url: { url } });
+  }
   return [
     { role: 'system', content: SYSTEM },
     { role: 'user', content }
   ];
 }
 
-function buildVisionMessages(problem, answerDataUrl, statementDataUrl) {
+function buildVisionMessages(problem, answerDataUrls, statementDataUrl, refAnswerDataUrl) {
+  const urls = Array.isArray(answerDataUrls) ? answerDataUrls.filter(Boolean) : (answerDataUrls ? [answerDataUrls] : []);
+  const imgDesc = describeVisionImages(statementDataUrl, refAnswerDataUrl, urls.length, '学生的完整解答过程');
+  const lead = imgDesc
+    ? `${imgDesc}请综合全部学生解答图片，对照题目原题${refAnswerDataUrl ? '、标准答案/参考解答' : ''}与评分要点，判定学生的解答过程是否正确。`
+    : `请判定下面这张考研数学大题解答图片是否正确。`;
   const content = [
     {
       type: 'text',
       text: [
-        statementDataUrl
-          ? `下面共有两张图片：第一张图片是【题目原题】，第二张图片是【学生的解答过程】。请结合题目原题与评分要点，判定学生的解答过程是否正确。`
-          : `请判定下面这张考研数学大题解答图片是否正确。`,
+        lead,
         `题目：${problem.title || '（无标题）'}`,
+        ...(refAnswerDataUrl ? ['标准答案 / 参考解答：见所附【标准答案 / 参考解答】图片（学生使用其他等价正确证法/解法同样判 AC）'] : []),
         problem.rubric ? `评分要点：${problem.rubric}` : `评分要点：（未提供，请按标准考研数学评分标准判断）`,
-        `判题规则：`,
-        `1. 只有解题思路正确、关键步骤完整、最终结果正确才判 AC；`,
-        `2. 关键步骤错误、计算错误、结论错误、证明不完整，或字迹模糊无法确认正确，判 WA；`,
-        `3. 只输出合法 JSON：{"verdict":"AC"或"WA","reason":"一句话简短理由，WA 时简要指出主要错误，避免未转义反斜杠"}`
+        `判题规则（所有大题统一严格标准）：`,
+        `1. 必须逐行审查每一步推导的逻辑与数学依据，确认每步变换均由题设条件、已知定理或前文结论合法推出；`,
+        `2. 哪怕最终答案正确，只要过程中存在凭空假设、无依据化简、漏用条件或关键跳步，一律判 WA（存在计算错误、结论错误、证明不完整或字迹模糊无法确认正确同样判 WA）；`,
+        `3. 允许合理的跳步（如显然的常规初等代数化简、基本求导/积分运算或标准已知公式的直接引用等不破坏逻辑严谨性的简写）；学生使用其他严谨等价的正确证法/解法同样判 AC；`,
+        `4. 只有解题思路正确、每步依据充分、关键步骤无缺失且最终结果正确时，才判 AC；`,
+        `5. 只输出合法 JSON：{"verdict":"AC"或"WA","reason":"一句话简短理由，WA 时明确指出具体哪一步存在凭空假设、无依据化简、漏用条件、关键跳步或计算错误，避免未转义反斜杠"}`
       ].join('\n')
     }
   ];
   if (statementDataUrl) {
     content.push({ type: 'image_url', image_url: { url: statementDataUrl } });
   }
-  content.push({ type: 'image_url', image_url: { url: answerDataUrl } });
+  if (refAnswerDataUrl) {
+    content.push({ type: 'image_url', image_url: { url: refAnswerDataUrl } });
+  }
+  for (const url of urls) {
+    content.push({ type: 'image_url', image_url: { url } });
+  }
   return [
     { role: 'system', content: SYSTEM },
     { role: 'user', content }
@@ -155,48 +198,63 @@ async function judgeSubmission(submissionId) {
   const t0 = Date.now();
   let result, meta;
   try {
+    const answerImageNames = parseAnswerImages(sub);
+    const loadRefAnswerDataUrl = () => {
+      if (!problem.answer_image) return null;
+      const refFile = path.join(config.answerDir, problem.answer_image);
+      return fs.existsSync(refFile) ? fileToDataUrl(refFile) : null;
+    };
+    const loadStatementDataUrl = () => {
+      if (!problem.statement_image) return null;
+      const stmtFile = path.join(config.statementDir, problem.statement_image);
+      return fs.existsSync(stmtFile) ? fileToDataUrl(stmtFile) : null;
+    };
+
     if (problem.type === 'proof') {
       const provider = pickProvider('vision');
       if (provider.mock) {
         result = { verdict: 'AC', reason: '（mock：图片判题默认 AC，仅供测试演示）' };
-        meta = { provider: 'mock', model: '-', latencyMs: 0 };
+        meta = { provider: 'mock', model: '-', latencyMs: 0, imageCount: answerImageNames.length, withAnswerImage: Boolean(problem.answer_image) };
       } else {
-        const answerFile = sub.answer_image ? path.join(config.submissionDir, sub.answer_image) : '';
-        if (!answerFile || !fs.existsSync(answerFile)) throw new Error('提交图片文件不存在');
-        const answerDataUrl = fileToDataUrl(answerFile);
-        let statementDataUrl = null;
-        if (problem.statement_image) {
-          const stmtFile = path.join(config.statementDir, problem.statement_image);
-          if (fs.existsSync(stmtFile)) statementDataUrl = fileToDataUrl(stmtFile);
-        }
-        result = await chatCompletion(provider, buildVisionMessages(problem, answerDataUrl, statementDataUrl));
+        if (!answerImageNames.length) throw new Error('提交图片文件不存在');
+        const answerDataUrls = answerImageNames.map(name => {
+          const answerFile = path.join(config.submissionDir, name);
+          if (!fs.existsSync(answerFile)) throw new Error('提交图片文件不存在');
+          return fileToDataUrl(answerFile);
+        });
+        const statementDataUrl = loadStatementDataUrl();
+        const refAnswerDataUrl = loadRefAnswerDataUrl();
+        result = await chatCompletion(provider, buildVisionMessages(problem, answerDataUrls, statementDataUrl, refAnswerDataUrl));
         meta = {
           provider: provider.name, model: provider.model,
           latencyMs: Date.now() - t0, usage: result.usage || null,
-          withStatementImage: Boolean(statementDataUrl)
+          withStatementImage: Boolean(statementDataUrl),
+          withAnswerImage: Boolean(refAnswerDataUrl),
+          imageCount: answerDataUrls.length
         };
       }
     } else if (problem.type === 'blank') {
       const provider = pickProvider('blank');
-      if (sub.answer_image) {
-        // 填空题图片提交：走视觉 AI 判题（附带原题图 + 答案图 + 标准答案 + 可选评分要点）
+      if (answerImageNames.length) {
+        // 填空题图片提交：走视觉 AI 判题（附带原题图 + 标准答案图 + 答案图（可多张） + 标准答案文本 + 可选评分要点）
         if (provider.mock) {
           result = { verdict: 'AC', reason: '（mock：填空题图片判题默认 AC，仅供测试演示）' };
-          meta = { provider: 'mock', model: '-', latencyMs: 0 };
+          meta = { provider: 'mock', model: '-', latencyMs: 0, imageCount: answerImageNames.length, withAnswerImage: Boolean(problem.answer_image) };
         } else {
-          const answerFile = path.join(config.submissionDir, sub.answer_image);
-          if (!fs.existsSync(answerFile)) throw new Error('提交图片文件不存在');
-          const answerDataUrl = fileToDataUrl(answerFile);
-          let statementDataUrl = null;
-          if (problem.statement_image) {
-            const stmtFile = path.join(config.statementDir, problem.statement_image);
-            if (fs.existsSync(stmtFile)) statementDataUrl = fileToDataUrl(stmtFile);
-          }
-          result = await chatCompletion(provider, buildBlankVisionMessages(problem, answerDataUrl, statementDataUrl));
+          const answerDataUrls = answerImageNames.map(name => {
+            const answerFile = path.join(config.submissionDir, name);
+            if (!fs.existsSync(answerFile)) throw new Error('提交图片文件不存在');
+            return fileToDataUrl(answerFile);
+          });
+          const statementDataUrl = loadStatementDataUrl();
+          const refAnswerDataUrl = loadRefAnswerDataUrl();
+          result = await chatCompletion(provider, buildBlankVisionMessages(problem, answerDataUrls, statementDataUrl, refAnswerDataUrl));
           meta = {
             provider: provider.name, model: provider.model,
             latencyMs: Date.now() - t0, usage: result.usage || null,
-            withStatementImage: Boolean(statementDataUrl)
+            withStatementImage: Boolean(statementDataUrl),
+            withAnswerImage: Boolean(refAnswerDataUrl),
+            imageCount: answerDataUrls.length
           };
         }
       } else if (sub.answer_text) {
@@ -205,16 +263,14 @@ async function judgeSubmission(submissionId) {
           result = mockJudgeText(problem, sub.answer_text);
           meta = { provider: 'mock', model: '-', latencyMs: 0 };
         } else {
-          let statementDataUrl = null;
-          if (provider.vision && problem.statement_image) {
-            const stmtFile = path.join(config.statementDir, problem.statement_image);
-            if (fs.existsSync(stmtFile)) statementDataUrl = fileToDataUrl(stmtFile);
-          }
-          result = await chatCompletion(provider, buildBlankMessages(problem, sub.answer_text, statementDataUrl));
+          const statementDataUrl = provider.vision ? loadStatementDataUrl() : null;
+          const refAnswerDataUrl = provider.vision ? loadRefAnswerDataUrl() : null;
+          result = await chatCompletion(provider, buildBlankMessages(problem, sub.answer_text, statementDataUrl, refAnswerDataUrl));
           meta = {
             provider: provider.name, model: provider.model,
             latencyMs: Date.now() - t0, usage: result.usage || null,
-            withStatementImage: Boolean(statementDataUrl)
+            withStatementImage: Boolean(statementDataUrl),
+            withAnswerImage: Boolean(refAnswerDataUrl)
           };
         }
       } else {

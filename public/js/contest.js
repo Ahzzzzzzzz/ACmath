@@ -4,6 +4,8 @@ const state = {
   contest: null,
   me: null,
   publicView: false,   // 赛后公开浏览模式（无需密码登录）
+  maxImages: 6,        // 单次提交允许上传的最大图片张数（由服务端配置下发）
+  boardDrafts: {},     // 各题手写画板暂存草稿（按 problem_id 隔离）
   problems: [],
   problemsLoaded: false,
   mine: [],            // 我的提交（含 verdict）
@@ -249,6 +251,7 @@ async function loadContest() {
   state.publicView = false;
   state.contest = data.contest;
   state.me = data.me;
+  state.maxImages = (data.contest && data.contest.max_images) || 6;
   state.problems = data.problems;
   state.problemsLoaded = data.contest.status !== 'upcoming';
   if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
@@ -361,7 +364,7 @@ function renderBanner() {
     if (state.publicView) {
       el.innerHTML = `
         <div class="banner ended banner-flex">
-          <span>比赛已结束，当前为赛后公开浏览模式，可查看题目与终榜；参赛选手可凭密码导出个人 PDF。</span>
+          <span>比赛已结束，当前为赛后公开浏览模式，可查看题目、终榜，并在排行榜点击成绩格查看他人提交；参赛选手可凭密码导出个人 PDF。</span>
           <span class="banner-actions">
             <button class="btn sm" id="banner-pwd-pdf">凭密码导出我的 PDF</button>
           </span>
@@ -369,7 +372,7 @@ function renderBanner() {
     } else {
       el.innerHTML = `
         <div class="banner ended banner-flex">
-          <span>比赛已结束，可以查看题目、提交记录与判题评语，无法继续提交。</span>
+          <span>比赛已结束，可查看题目、判题评语，并在排行榜点击成绩格查看他人提交（无法继续提交）。</span>
           <span class="banner-actions">
             <button class="btn sm" id="banner-my-pdf">下载我的提交报告（PDF）</button>
             <button class="btn ghost sm" id="banner-pwd-pdf">凭密码导出 PDF</button>
@@ -438,7 +441,10 @@ function tick() {
   if (st !== lastBannerStatus) renderBanner();
   if (!state.publicView) {
     if (st === 'ended' && prevStatus && prevStatus !== 'ended') {
-      setTimeout(() => refreshMine().then(renderRecords).catch(() => {}), 300);
+      setTimeout(() => {
+        refreshMine().then(renderRecords).catch(() => {});
+        loadScoreboard();
+      }, 300);
     }
     if (st !== 'upcoming' && !state.problemsLoaded) reloadOnStart();
   }
@@ -514,24 +520,61 @@ function openProblem(pid) {
   const canSubmit = !state.publicView && st === 'running';
   const readOnlyEnded = state.publicView || st === 'ended';
   const isImageType = p.type === 'proof' || p.type === 'blank';
+  const maxImages = state.maxImages || 6;
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const typeHint = p.type === 'choice' ? '请输入你的选项（如 A）'
-    : p.type === 'blank' ? '请上传你的填空题答案图片'
-    : '请上传你的解答过程图片';
+    : p.type === 'blank' ? `请上传你的填空题答案图片（最多 ${maxImages} 张）`
+    : `请上传你的解答过程图片（最多 ${maxImages} 张，可按顺序上传多页）`;
 
+  const hasDraft = Boolean(state.boardDrafts[p.id] && state.boardDrafts[p.id].strokes && state.boardDrafts[p.id].strokes.length);
   const bodyHtml = readOnlyEnded
     ? `${p.statement_image ? '' : '<p style="color:var(--muted);font-size:13px;margin:10px 0">本题未上传题面图片。</p>'}
        <p style="color:var(--muted);font-size:13px;margin-top:8px">比赛已结束，当前仅供浏览题目。</p>`
     : (isImageType
       ? `<div id="submit-area">
            <label>${typeHint}</label>
-           <input type="file" id="img-input" accept="image/*" capture="environment">
-           <img class="preview-img hidden" id="preview" alt="预览">
+           <div class="upload-actions">
+             <span class="btn upload-btn${canSubmit ? '' : ' disabled'}">
+               <span>选择图片 / 文件</span>
+               <input type="file" id="img-input" accept="image/*" multiple aria-label="选择图片或文件" ${canSubmit ? '' : 'disabled'}>
+             </span>
+             <span class="btn upload-btn upload-camera-btn${canSubmit ? '' : ' disabled'}">
+               <span>拍照上传</span>
+               <input type="file" id="camera-input" accept="image/*" capture="environment" aria-label="拍照上传" ${canSubmit ? '' : 'disabled'}>
+             </span>
+             <button type="button" class="btn upload-btn upload-draw-btn" id="draw-btn" ${canSubmit ? '' : 'disabled'}>${hasDraft ? '手写画板（有草稿）' : '手写画板'}</button>
+             <button type="button" class="btn upload-btn upload-paste-btn" id="paste-btn" ${canSubmit ? '' : 'disabled'}>粘贴图片</button>
+           </div>
+           <div class="upload-paste-box${canSubmit ? '' : ' disabled'}" id="paste-box" ${canSubmit ? 'contenteditable="true"' : ''} role="textbox" aria-label="粘贴或拖拽图片区域" data-placeholder="点击或长按此处粘贴图片（电脑可直接 Ctrl+V / Cmd+V，也支持拖拽多张图片）"></div>
+           <div class="upload-file-row">
+             <span class="upload-file-info" id="img-file-info">未选择图片（支持手写画板、相册/文件、粘贴或拖拽，最多 ${maxImages} 张，单张 ≤ 20MB）</span>
+             <button type="button" class="upload-clear hidden" id="img-clear">清空全部</button>
+           </div>
+           <div class="preview-grid hidden" id="preview-list"></div>
          </div>`
       : `<div id="submit-area">
            <label>${typeHint}</label>
            <input type="text" id="ans-input" placeholder="${typeHint}" maxlength="500">
          </div>`);
+
+  let pendingItems = [];
+  let itemSeq = 0;
+  let pasteSeq = 0;
+  let drawSeq = 0;
+  let onDocPaste = null;
+
+  const cleanupResources = () => {
+    closeImageCropper();
+    closeDrawingBoard();
+    if (onDocPaste) {
+      document.removeEventListener('paste', onDocPaste);
+      onDocPaste = null;
+    }
+    for (const item of pendingItems) {
+      if (item.url) URL.revokeObjectURL(item.url);
+    }
+    pendingItems = [];
+  };
 
   const mask = openModal(`
     <h2>${esc(p.letter)}. ${esc(p.title) || '题目'}</h2>
@@ -542,68 +585,383 @@ function openProblem(pid) {
       <button class="btn ghost" id="close">关闭</button>
       ${readOnlyEnded ? '' : `<button class="btn" id="submit" ${canSubmit ? '' : 'disabled'}>${canSubmit ? '提交' : '比赛未开始'}</button>`}
     </div>
-  `);
+  `, { onClose: cleanupResources });
 
   // 题面图片（若管理员上传了；赛后公开可访问，无需带 token）
   const stmtImg = mask.querySelector('#stmt-img');
+  let statementResolvedUrl = '';
   if (p.statement_image) {
     const rawUrl = `/api/files/statements/${encodeURIComponent(p.statement_image)}`;
-    stmtImg.src = readOnlyEnded ? rawUrl : tokenUrl(rawUrl);
+    statementResolvedUrl = readOnlyEnded ? rawUrl : tokenUrl(rawUrl);
+    stmtImg.src = statementResolvedUrl;
     stmtImg.classList.remove('hidden');
   }
 
   mask.querySelector('#close').addEventListener('click', closeModal);
   if (readOnlyEnded) return;
 
-  let pendingFile = null;
-  if (isImageType) {
-    const input = mask.querySelector('#img-input');
-    const preview = mask.querySelector('#preview');
-    input.addEventListener('change', () => {
-      const file = input.files[0];
-      if (!file) return;
-      if (file.size > 20 * 1024 * 1024) { toast('图片超过 20MB', false); return; }
-      pendingFile = file;
-      preview.src = URL.createObjectURL(file);
-      preview.classList.remove('hidden');
-    });
-  }
-
-  mask.querySelector('#submit').addEventListener('click', async () => {
+  const doSubmit = async () => {
     const btn = mask.querySelector('#submit');
+    if (btn.disabled) return false;
     btn.disabled = true;
     try {
+      let submittedCount = 0;
       if (isImageType) {
-        if (!pendingFile) { toast(p.type === 'blank' ? '请先选择答案图片' : '请先选择解答图片', false); btn.disabled = false; return; }
-        toast('正在压缩并上传…');
-        const dataUrl = await fileToJpeg(pendingFile);
+        if (!pendingItems.length) {
+          toast(p.type === 'blank' ? '请先选择、粘贴或手写答案图片' : '请先选择、粘贴或手写解答图片', false);
+          btn.disabled = false;
+          return false;
+        }
+        const total = pendingItems.length;
+        submittedCount = total;
         const form = new FormData();
         form.append('problem_id', String(p.id));
-        form.append('image', dataUrlToBlob(dataUrl), 'answer.jpg');
+        for (let i = 0; i < total; i++) {
+          if (total === 1) toast('正在压缩并上传…');
+          else toast(`正在压缩第 ${i + 1}/${total} 张图片…`);
+          const dataUrl = await fileToJpeg(pendingItems[i].file);
+          form.append('image', dataUrlToBlob(dataUrl), `answer-${i + 1}.jpg`);
+        }
+        if (total > 1) toast(`正在上传 ${total} 张图片…`);
         await API.post('/api/submissions', form, true);
       } else {
         const val = mask.querySelector('#ans-input').value;
-        if (!val.trim()) { toast('请填写答案', false); btn.disabled = false; return; }
+        if (!val.trim()) { toast('请填写答案', false); btn.disabled = false; return false; }
         await API.post('/api/submissions', { problem_id: p.id, answer_text: val });
       }
-      toast('已提交，等待 AI 判题…');
+      delete state.boardDrafts[p.id];
+      toast(submittedCount > 1 ? `已提交 ${submittedCount} 张图片，等待 AI 判题…` : '已提交，等待 AI 判题…');
       closeModal();
       await refreshMine();
       renderProblems();
       renderRecords();
+      return true;
     } catch (err) {
-      if (err.status === 401) { sessionFail(err); return; }
+      if (err.status === 401) { closeModal(); sessionFail(err); return false; }
       toast(err.message, false);
       if (err.status === 403 && err.message && err.message.includes('用户名')) {
         state.me.username = null;
         document.getElementById('who').textContent = '';
         closeModal();
         ensureUsername().then(ok => { if (ok) loadScoreboard(); });
-        return;
+        return false;
       }
       btn.disabled = false;
+      return false;
     }
-  });
+  };
+
+  if (isImageType) {
+    const fileInput = mask.querySelector('#img-input');
+    const cameraInput = mask.querySelector('#camera-input');
+    const drawBtn = mask.querySelector('#draw-btn');
+    const pasteBtn = mask.querySelector('#paste-btn');
+    const pasteBox = mask.querySelector('#paste-box');
+    const fileInfo = mask.querySelector('#img-file-info');
+    const clearBtn = mask.querySelector('#img-clear');
+    const previewList = mask.querySelector('#preview-list');
+    const defaultInfo = `未选择图片（支持手写画板、相册/文件、粘贴或拖拽，最多 ${maxImages} 张，单张 ≤ 20MB）`;
+    const refreshDrawBtnLabel = () => {
+      if (!drawBtn) return;
+      const d = state.boardDrafts[p.id];
+      drawBtn.textContent = (d && d.strokes && d.strokes.length) ? '手写画板（有草稿）' : '手写画板';
+    };
+
+    const formatSize = bytes => {
+      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+      if (bytes >= 1024) return Math.round(bytes / 1024) + ' KB';
+      return bytes + ' B';
+    };
+
+    const renderPreviews = () => {
+      if (!pendingItems.length) {
+        if (previewList) {
+          previewList.innerHTML = '';
+          previewList.classList.add('hidden');
+        }
+        if (fileInfo) fileInfo.textContent = defaultInfo;
+        if (clearBtn) clearBtn.classList.add('hidden');
+        return;
+      }
+      const totalSize = pendingItems.reduce((sum, it) => sum + (it.size || 0), 0);
+      if (fileInfo) {
+        fileInfo.textContent = `已选 ${pendingItems.length} / ${maxImages} 张图片（共 ${formatSize(totalSize)}）· 点击「裁剪」可框选本题区域`;
+      }
+      if (clearBtn) clearBtn.classList.remove('hidden');
+      if (!previewList) return;
+      const multi = pendingItems.length > 1;
+      previewList.innerHTML = pendingItems.map((it, idx) => `
+        <div class="preview-item" data-id="${it.id}">
+          <span class="preview-idx">${idx + 1}</span>
+          ${it.cropped ? '<span class="preview-cropped">已裁剪</span>' : ''}
+          <img class="preview-thumb" src="${it.url}" alt="预览 ${idx + 1}" data-crop="1" title="点击截取本题区域">
+          <div class="preview-item-bar">
+            <span class="preview-item-name" title="${esc(it.name)}（${formatSize(it.size)}）">${esc(it.name)}</span>
+            <span class="preview-item-ops">
+              <button type="button" class="preview-op crop" data-crop="1" title="截取本题区域">裁剪</button>
+              ${multi ? `<button type="button" class="preview-op" data-move="-1" title="前移" ${idx === 0 ? 'disabled' : ''}>←</button>` : ''}
+              ${multi ? `<button type="button" class="preview-op" data-move="1" title="后移" ${idx === pendingItems.length - 1 ? 'disabled' : ''}>→</button>` : ''}
+              <button type="button" class="preview-op del" data-remove="1" title="移除此图">×</button>
+            </span>
+          </div>
+        </div>
+      `).join('');
+      previewList.classList.remove('hidden');
+    };
+
+    const removeItem = id => {
+      const idx = pendingItems.findIndex(it => it.id === id);
+      if (idx === -1) return;
+      const [removed] = pendingItems.splice(idx, 1);
+      if (removed && removed.url) URL.revokeObjectURL(removed.url);
+      renderPreviews();
+    };
+
+    const moveItem = (id, delta) => {
+      const idx = pendingItems.findIndex(it => it.id === id);
+      const next = idx + delta;
+      if (idx === -1 || next < 0 || next >= pendingItems.length) return;
+      const tmp = pendingItems[idx];
+      pendingItems[idx] = pendingItems[next];
+      pendingItems[next] = tmp;
+      renderPreviews();
+    };
+
+    const cropItem = async id => {
+      const item = pendingItems.find(it => it.id === id);
+      if (!item) return;
+      const res = await openImageCropper(item.file, { origFile: item.origFile, canRestore: item.cropped });
+      if (!res || !res.file) return;
+      const current = pendingItems.find(it => it.id === id);
+      if (!current) return;
+      if (current.url) URL.revokeObjectURL(current.url);
+      current.file = res.file;
+      current.size = res.file.size || 0;
+      current.url = URL.createObjectURL(res.file);
+      current.cropped = !res.restored;
+      renderPreviews();
+      toast(res.restored ? '已还原原图' : '已截取选中区域');
+    };
+
+    const clearAll = () => {
+      for (const it of pendingItems) {
+        if (it.url) URL.revokeObjectURL(it.url);
+      }
+      pendingItems = [];
+      renderPreviews();
+    };
+
+    const addFiles = (rawList, sourceLabel) => {
+      const incoming = Array.from(rawList || []).filter(Boolean);
+      if (!incoming.length) return 0;
+      let added = 0;
+      let skippedType = 0;
+      let skippedSize = 0;
+      let skippedLimit = 0;
+
+      for (const file of incoming) {
+        if (file.type && !file.type.startsWith('image/')) {
+          skippedType++;
+          continue;
+        }
+        if (file.size > 20 * 1024 * 1024) {
+          skippedSize++;
+          continue;
+        }
+        if (pendingItems.length >= maxImages) {
+          skippedLimit++;
+          continue;
+        }
+        const id = ++itemSeq;
+        const url = URL.createObjectURL(file);
+        const name = (file.name && file.name.trim()) ? file.name.trim() : `图片-${id}.png`;
+        const item = { id, file, origFile: file, cropped: false, url, name, size: file.size || 0 };
+        pendingItems.push(item);
+        added++;
+
+        // 异步校验文件是否可正常解码为图片，避免无效文件进入待提交队列
+        const probe = new Image();
+        probe.onerror = () => {
+          if (!pendingItems.some(x => x.id === id)) return;
+          removeItem(id);
+          toast(`无法解析图片「${name}」，请选择 JPG / PNG / WEBP 格式`, false);
+        };
+        probe.src = url;
+      }
+
+      if (added > 0) {
+        renderPreviews();
+        if (sourceLabel) toast(`已${sourceLabel} ${added} 张图片`);
+      }
+      if (skippedType > 0) toast('仅支持图片文件（如 JPG、PNG、WEBP）', false);
+      if (skippedSize > 0) toast('单张图片不能超过 20MB', false);
+      if (skippedLimit > 0) toast(`单次最多上传 ${maxImages} 张图片，超出部分已忽略`, false);
+      return added;
+    };
+
+    const extractClipboardImages = cd => {
+      if (!cd) return [];
+      const fromItems = [];
+      if (cd.items && cd.items.length) {
+        for (const item of Array.from(cd.items)) {
+          if (item.kind === 'file' && (!item.type || item.type.startsWith('image/'))) {
+            const f = item.getAsFile();
+            if (f) fromItems.push(f);
+          }
+        }
+      }
+      const fromFiles = cd.files && cd.files.length
+        ? Array.from(cd.files).filter(f => !f.type || f.type.startsWith('image/'))
+        : [];
+      const raw = fromFiles.length > fromItems.length ? fromFiles : fromItems;
+      return raw.map(f => {
+        if (!f.name || f.name === 'blob' || /^image\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name)) {
+          const ext = ((f.type || '').split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+          pasteSeq++;
+          try {
+            return new File([f], `粘贴图片-${pasteSeq}.${ext}`, { type: f.type || 'image/png' });
+          } catch {
+            return f;
+          }
+        }
+        return f;
+      });
+    };
+
+    if (previewList) {
+      previewList.addEventListener('click', e => {
+        const card = e.target.closest('.preview-item');
+        if (!card) return;
+        const id = parseInt(card.dataset.id, 10);
+        if (e.target.closest('[data-crop]')) { cropItem(id); return; }
+        const moveBtn = e.target.closest('[data-move]');
+        if (moveBtn) { moveItem(id, parseInt(moveBtn.dataset.move, 10)); return; }
+        if (e.target.closest('[data-remove]')) { removeItem(id); }
+      });
+    }
+
+    const onFilePicked = input => {
+      const list = input.files ? Array.from(input.files) : [];
+      // 清空 value，确保重复选择同一文件或连续重新拍照时仍能触发 change
+      input.value = '';
+      addFiles(list, '');
+    };
+
+    if (fileInput) fileInput.addEventListener('change', () => onFilePicked(fileInput));
+    if (cameraInput) cameraInput.addEventListener('change', () => onFilePicked(cameraInput));
+    if (clearBtn) clearBtn.addEventListener('click', clearAll);
+
+    if (pasteBtn && canSubmit) {
+      pasteBtn.addEventListener('click', async () => {
+        if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+          try {
+            const clipItems = await navigator.clipboard.read();
+            const files = [];
+            for (const clipItem of clipItems) {
+              const types = (clipItem.types || []).filter(t => t.startsWith('image/'));
+              if (!types.length) continue;
+              const preferred = types.find(t => t === 'image/png' || t === 'image/jpeg' || t === 'image/webp') || types[0];
+              const blob = await clipItem.getType(preferred);
+              const ext = (preferred.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+              pasteSeq++;
+              files.push(new File([blob], `粘贴图片-${pasteSeq}.${ext}`, { type: preferred }));
+            }
+            if (files.length) {
+              addFiles(files, '粘贴');
+            } else {
+              toast('剪贴板中没有图片', false);
+            }
+            return;
+          } catch (err) {
+            if (err && err.name === 'NotAllowedError') {
+              if (pasteBox) pasteBox.focus();
+              toast('请直接按 Ctrl+V / Cmd+V，或长按下方粘贴区选择「粘贴」', false);
+              return;
+            }
+            // 其他环境限制时回退到聚焦粘贴框引导
+          }
+        }
+        if (pasteBox) pasteBox.focus();
+        toast('请按 Ctrl+V / Cmd+V，或长按下方粘贴区选择「粘贴」', false);
+      });
+    }
+
+    if (pasteBox && canSubmit) {
+      pasteBox.addEventListener('input', () => {
+        if (pasteBox.textContent || pasteBox.childNodes.length) pasteBox.innerHTML = '';
+      });
+      pasteBox.addEventListener('dragover', e => {
+        e.preventDefault();
+        pasteBox.classList.add('dragover');
+      });
+      pasteBox.addEventListener('dragleave', () => pasteBox.classList.remove('dragover'));
+      pasteBox.addEventListener('drop', e => {
+        e.preventDefault();
+        pasteBox.classList.remove('dragover');
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) addFiles(files, '添加');
+      });
+    }
+
+    if (drawBtn && canSubmit) {
+      drawBtn.addEventListener('click', async () => {
+        if (pendingItems.length >= maxImages) {
+          toast(`单次最多上传 ${maxImages} 张图片，请先移除部分图片后再手写`, false);
+          return;
+        }
+        const res = await openDrawingBoard({
+          title: `手写画板 · ${p.letter}. ${p.title || '题目'}`,
+          problem: {
+            letter: p.letter,
+            title: p.title || '题目',
+            typeName: typeName[p.type] || p.type
+          },
+          statementUrl: statementResolvedUrl,
+          existingCount: pendingItems.length,
+          draft: state.boardDrafts[p.id] || null,
+          onDraftChange: nextDraft => {
+            if (nextDraft) state.boardDrafts[p.id] = nextDraft;
+            else delete state.boardDrafts[p.id];
+            refreshDrawBtnLabel();
+          }
+        });
+        if (!res || !res.file || !document.body.contains(mask)) return;
+        drawSeq++;
+        let namedFile = res.file;
+        try {
+          namedFile = new File([res.file], `画板手写-${drawSeq}.jpg`, { type: 'image/jpeg' });
+        } catch { /* 回退原 File */ }
+        delete state.boardDrafts[p.id];
+        refreshDrawBtnLabel();
+        const added = addFiles([namedFile], res.action === 'submit' ? '' : '添加画板');
+        if (res.action === 'submit' && added > 0) {
+          await doSubmit();
+        }
+      });
+    }
+
+    if (canSubmit) {
+      onDocPaste = e => {
+        if (!document.body.contains(mask)) { cleanupResources(); return; }
+        if (document.querySelector('.crop-mask') || document.querySelector('.draw-mask')) return;
+        const inPasteBox = !!(pasteBox && (e.target === pasteBox || pasteBox.contains(e.target)));
+        if (!inPasteBox && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+        const images = extractClipboardImages(e.clipboardData);
+        if (images.length) {
+          e.preventDefault();
+          addFiles(images, '粘贴');
+          if (pasteBox) pasteBox.innerHTML = '';
+        } else if (inPasteBox) {
+          e.preventDefault();
+          toast('剪贴板中没有图片', false);
+          if (pasteBox) pasteBox.innerHTML = '';
+        }
+      };
+      document.addEventListener('paste', onDocPaste);
+    }
+  }
+
+  mask.querySelector('#submit').addEventListener('click', doSubmit);
 }
 
 /* ================= 提交记录（赛时隐藏判题理由；赛后自动解锁评语与个人 PDF 报告） ================= */
@@ -632,16 +990,22 @@ function renderRecords() {
     body.innerHTML = `<tr><td colspan="${ended ? 5 : 4}" style="text-align:center;color:var(--muted)">暂无提交</td></tr>`;
     return;
   }
-  body.innerHTML = state.mine.map(s => `
+  body.innerHTML = state.mine.map(s => {
+    const imgs = submissionImages(s);
+    const contentHtml = imgs.length
+      ? `<span class="record-img-links">${imgs.map((f, idx) =>
+          `<a href="${tokenUrl(`/api/files/submissions/${encodeURIComponent(f)}`)}" target="_blank">${imgs.length > 1 ? `图${idx + 1}` : '查看图片'}</a>`
+        ).join('')}</span>`
+      : `<span style="color:var(--muted)">${esc(s.answer_text || '')}</span>`;
+    return `
     <tr>
       <td>${fmtDate(s.submit_time)}</td>
       <td>${esc(s.letter)}. ${esc(s.title) || ''}</td>
       <td>${verdictChip(s.verdict)}</td>
-      <td>${s.answer_image
-        ? `<a href="${tokenUrl(`/api/files/submissions/${encodeURIComponent(s.answer_image)}`)}" target="_blank">查看图片</a>`
-        : `<span style="color:var(--muted)">${esc(s.answer_text || '')}</span>`}</td>
+      <td>${contentHtml}</td>
       ${ended ? `<td class="reason-cell">${s.judge_reason ? esc(s.judge_reason) : '<span style="color:var(--muted)">—</span>'}</td>` : ''}
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 }
 
 /* ================= 排行榜（ICPC 风格） ================= */
@@ -667,6 +1031,7 @@ function renderBoard() {
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const cStatus = (sb.contest && sb.contest.status) || statusOf(state.contest);
+  const canInspectSubs = cStatus === 'ended';
   const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
     : cStatus === 'upcoming' ? '未开始'
     : '已结束 · 终榜';
@@ -682,12 +1047,14 @@ function renderBoard() {
         <span class="board-stat">选手 <b>${userCount}</b></span>
         <span class="board-stat">通过 <b>${totalAc}</b></span>
         <span class="board-stat">提交 <b>${totalSub}</b></span>
+        ${canInspectSubs ? '<span class="board-hint">点击成绩格或选手名可查看他人提交</span>' : ''}
       </div>
       <div class="board-legend">
         <span class="leg"><i class="sw fb">★</i>一血</span>
         <span class="leg"><i class="sw ac">+</i>通过</span>
         <span class="leg"><i class="sw wa">-</i>未通过</span>
         <span class="leg"><i class="sw pend">…</i>判题中</span>
+        ${canInspectSubs ? '<button class="btn ghost sm" id="board-all-subs">查看全部提交</button>' : ''}
         ${state.publicView ? '<button class="btn ghost sm" id="pub-board-refresh">刷新</button>' : ''}
       </div>
     </div>`;
@@ -720,23 +1087,29 @@ function renderBoard() {
 
   const rows = sb.rows.map(r => {
     const cells = sb.problems.map(p => {
-      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0 };
+      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0, attempts: 0 };
+      const hasSub = Boolean(d.solved || d.wrongs > 0 || d.pending > 0 || d.attempts > 0);
+      const clickableAttr = canInspectSubs && hasSub
+        ? ` data-sub-user="${r.userId}" data-sub-prob="${p.id}" role="button" tabindex="0"`
+        : '';
+      const clickCls = canInspectSubs && hasSub ? ' clickable' : '';
+      const clickTip = canInspectSubs && hasSub ? ' · 点击查看该选手本题提交' : '';
       let inner;
       if (d.solved) {
         const isFb = sb.firstBlood && sb.firstBlood[p.id] === r.userId;
-        const cls = isFb ? 'b-tile fb' : 'b-tile ac';
+        const cls = (isFb ? 'b-tile fb' : 'b-tile ac') + clickCls;
         const plus = d.wrongs > 0 ? `+${d.wrongs}` : '+';
         const showTime = d.wrongs > 0 ? (d.rawTime || d.time) : d.time;
-        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}`;
-        inner = `<span class="${cls}" title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
+        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}${clickTip}`;
+        inner = `<span class="${cls}"${clickableAttr} title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
       } else if (d.pending > 0) {
-        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}`;
+        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
         inner = d.wrongs > 0
-          ? `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
-          : `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">…</span></span>`;
+          ? `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
+          : `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">…</span></span>`;
       } else if (d.wrongs > 0) {
-        const tip = `未通过（错误 ${d.wrongs} 次）`;
-        inner = `<span class="b-tile wa" title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
+        const tip = `未通过（错误 ${d.wrongs} 次）${clickTip}`;
+        inner = `<span class="b-tile wa${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
       } else {
         inner = `<span class="b-none" title="未提交">·</span>`;
       }
@@ -747,10 +1120,11 @@ function renderBoard() {
     const rankHtml = r.solved > 0 && r.rank <= 3
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
+    const userClickable = canInspectSubs && (r.totalSubs == null || r.totalSubs > 0);
     return `
       <tr class="${isMe ? 'my-row' : ''}">
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}"><span class="name-wrap"><span class="name-text">${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
+        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -775,9 +1149,27 @@ function renderBoard() {
   el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
   const pubRefresh = el.querySelector('#pub-board-refresh');
   if (pubRefresh) pubRefresh.addEventListener('click', loadScoreboard);
+  const allSubsBtn = el.querySelector('#board-all-subs');
+  if (allSubsBtn) {
+    allSubsBtn.addEventListener('click', () => openBoardSubmissionsModal({ contest: state.contest, scoreboard: sb }));
+  }
   el.querySelectorAll('th.prob-h.clickable').forEach(th => {
     th.addEventListener('click', () => openProblem(parseInt(th.dataset.pid, 10)));
   });
+  if (canInspectSubs) {
+    const openTarget = target => openBoardSubmissionsModal({
+      contest: state.contest,
+      scoreboard: sb,
+      userId: target.dataset.subUser ? parseInt(target.dataset.subUser, 10) : null,
+      problemId: target.dataset.subProb ? parseInt(target.dataset.subProb, 10) : null
+    });
+    el.querySelectorAll('[data-sub-user]').forEach(node => {
+      node.addEventListener('click', () => openTarget(node));
+      node.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTarget(node); }
+      });
+    });
+  }
 }
 
 /* ================= 实时通信 ================= */

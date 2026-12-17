@@ -367,12 +367,45 @@ document.getElementById('refresh-contests').addEventListener('click', async () =
 });
 
 /* ================= 题目管理 ================= */
+let addAnsPreviewUrl = null;
+const resetAddAnsPreview = () => {
+  if (addAnsPreviewUrl) { URL.revokeObjectURL(addAnsPreviewUrl); addAnsPreviewUrl = null; }
+  const img = document.getElementById('p-ans-preview');
+  if (img) { img.removeAttribute('src'); img.classList.add('hidden'); }
+};
+
 const pTypeRowToggle = () => {
   const t = document.getElementById('p-type').value;
   document.getElementById('p-answer-row').classList.toggle('hidden', t === 'proof');
+  document.getElementById('p-answer-img-row').classList.toggle('hidden', t === 'choice');
   document.getElementById('p-rubric-row').classList.toggle('hidden', t === 'choice');
+  if (t === 'choice') {
+    const ansInput = document.getElementById('p-ans-img');
+    if (ansInput) ansInput.value = '';
+    resetAddAnsPreview();
+  }
 };
 document.getElementById('p-type').addEventListener('change', pTypeRowToggle);
+document.getElementById('p-ans-img').addEventListener('change', () => {
+  const input = document.getElementById('p-ans-img');
+  const preview = document.getElementById('p-ans-preview');
+  const file = input.files && input.files[0];
+  resetAddAnsPreview();
+  if (!file) return;
+  if (file.type && !file.type.startsWith('image/')) {
+    input.value = '';
+    toast('请选择图片文件作为标准答案', false);
+    return;
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    input.value = '';
+    toast('标准答案图片超过 20MB', false);
+    return;
+  }
+  addAnsPreviewUrl = URL.createObjectURL(file);
+  preview.src = addAnsPreviewUrl;
+  preview.classList.remove('hidden');
+});
 
 async function renderProblems() {
   const cid = currentContestId();
@@ -386,18 +419,26 @@ async function renderProblems() {
     return;
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
-  body.innerHTML = A.problems.map(p => `
+  body.innerHTML = A.problems.map(p => {
+    const ansParts = [];
+    if (p.answer_image) {
+      ansParts.push(`<a href="${tokenUrlAdmin(`/api/admin/files/answers/${encodeURIComponent(p.answer_image)}`)}" target="_blank">查看答案图</a>`);
+    }
+    if (p.answer_text) ansParts.push(esc(p.answer_text));
+    if (p.rubric) ansParts.push(esc(p.rubric));
+    return `
     <tr>
       <td>${esc(p.letter)}</td>
       <td>${esc(p.title) || '（无标题）'}</td>
       <td>${typeName[p.type] || esc(p.type)}</td>
       <td>${p.statement_image ? `<a href="${tokenUrlAdmin(`/api/files/statements/${encodeURIComponent(p.statement_image)}`)}" target="_blank">查看</a>` : '—'}</td>
-      <td style="max-width:220px;white-space:normal">${esc([p.answer_text, p.rubric].filter(Boolean).join(' ｜ ') || '—')}</td>
+      <td style="max-width:260px;white-space:normal">${ansParts.length ? ansParts.join(' ｜ ') : '—'}</td>
       <td>
         <button class="btn ghost sm" data-edit="${p.id}">编辑</button>
         <button class="btn red sm" data-del="${p.id}">删除</button>
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
   body.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => openEditProblem(parseInt(b.dataset.edit, 10))));
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除题目将同时删除其所有提交，确定？')) return;
@@ -412,6 +453,11 @@ async function renderProblems() {
 
 function openEditProblem(id) {
   const p = A.problems.find(x => x.id === id);
+  const currentAnsUrl = p.answer_image ? tokenUrlAdmin(`/api/admin/files/answers/${encodeURIComponent(p.answer_image)}`) : '';
+  let epAnsPreviewUrl = null;
+  const cleanupEpPreview = () => {
+    if (epAnsPreviewUrl) { URL.revokeObjectURL(epAnsPreviewUrl); epAnsPreviewUrl = null; }
+  };
   const mask = openModal(`
     <h2>编辑题目 ${esc(p.letter)}</h2>
     <label>题型</label>
@@ -422,36 +468,89 @@ function openEditProblem(id) {
     </select>
     <label>题目名称</label><input type="text" id="ep-title" value="${esc(p.title)}">
     <label>替换题面图片（可选）</label><input type="file" id="ep-stmt" accept="image/*">
-    <label>标准答案</label><input type="text" id="ep-answer" value="${esc(p.answer_text || '')}">
-    <label>评分要点（填空题 / 大题 AI 判题参考，可选）</label><textarea id="ep-rubric" rows="2">${esc(p.rubric || '')}</textarea>
+    <div id="ep-answer-text-box" class="${p.type === 'proof' ? 'hidden' : ''}">
+      <label>标准答案文本</label><input type="text" id="ep-answer" value="${esc(p.answer_text || '')}">
+    </div>
+    <div id="ep-answer-img-box" class="${p.type === 'choice' ? 'hidden' : ''}">
+      <label>标准答案 / 参考解答图片（可选，供填空题 / 大题 AI 视觉判题对照）</label>
+      ${currentAnsUrl ? `
+        <div class="admin-ans-current">
+          <a href="${currentAnsUrl}" target="_blank">查看当前答案图</a>
+          <label class="admin-check-inline"><input type="checkbox" id="ep-clear-ans-img"> 删除当前答案图</label>
+        </div>
+        <img class="preview-img" id="ep-ans-current-img" src="${currentAnsUrl}" alt="当前标准答案图片">
+      ` : ''}
+      <input type="file" id="ep-ans-img" accept="image/*">
+      <img class="preview-img hidden" id="ep-ans-preview" alt="新标准答案图片预览">
+    </div>
+    <div id="ep-rubric-box" class="${p.type === 'choice' ? 'hidden' : ''}">
+      <label>评分要点（填空题 / 大题 AI 判题参考，可选）</label><textarea id="ep-rubric" rows="2">${esc(p.rubric || '')}</textarea>
+    </div>
     <div class="actions">
       <button class="btn ghost" id="cancel">取消</button>
       <button class="btn" id="save">保存</button>
     </div>
-  `);
+  `, { onClose: cleanupEpPreview });
+
+  const epTypeSel = mask.querySelector('#ep-type');
+  const epAnsInput = mask.querySelector('#ep-ans-img');
+  const epAnsPreview = mask.querySelector('#ep-ans-preview');
+  const epClearChk = mask.querySelector('#ep-clear-ans-img');
+
+  epTypeSel.addEventListener('change', () => {
+    const t = epTypeSel.value;
+    mask.querySelector('#ep-answer-text-box').classList.toggle('hidden', t === 'proof');
+    mask.querySelector('#ep-answer-img-box').classList.toggle('hidden', t === 'choice');
+    mask.querySelector('#ep-rubric-box').classList.toggle('hidden', t === 'choice');
+  });
+  epAnsInput.addEventListener('change', () => {
+    const f = epAnsInput.files && epAnsInput.files[0];
+    cleanupEpPreview();
+    if (!f) { epAnsPreview.removeAttribute('src'); epAnsPreview.classList.add('hidden'); return; }
+    if (f.type && !f.type.startsWith('image/')) { epAnsInput.value = ''; toast('请选择图片文件', false); return; }
+    if (f.size > 20 * 1024 * 1024) { epAnsInput.value = ''; toast('标准答案图片超过 20MB', false); return; }
+    if (epClearChk) epClearChk.checked = false;
+    epAnsPreviewUrl = URL.createObjectURL(f);
+    epAnsPreview.src = epAnsPreviewUrl;
+    epAnsPreview.classList.remove('hidden');
+  });
+
   mask.querySelector('#cancel').addEventListener('click', closeModal);
   mask.querySelector('#save').addEventListener('click', async () => {
     try {
-      const fileInput = mask.querySelector('#ep-stmt');
-      const hasFile = fileInput.files.length > 0;
+      const nextType = epTypeSel.value;
+      const stmtInput = mask.querySelector('#ep-stmt');
+      const hasStmt = stmtInput.files.length > 0;
+      const hasAnsImg = nextType !== 'choice' && epAnsInput.files.length > 0;
+      const clearAnsImg = Boolean(epClearChk && epClearChk.checked && !hasAnsImg);
+      const isForm = hasStmt || hasAnsImg;
       let form;
-      if (hasFile) {
-        const dataUrl = await fileToJpeg(fileInput.files[0]);
+      if (isForm) {
+        toast('正在压缩上传图片…');
         form = new FormData();
-        form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
-        form.append('type', mask.querySelector('#ep-type').value);
+        form.append('type', nextType);
         form.append('title', mask.querySelector('#ep-title').value);
         form.append('answer_text', mask.querySelector('#ep-answer').value);
         form.append('rubric', mask.querySelector('#ep-rubric').value);
+        if (clearAnsImg) form.append('clear_answer_image', '1');
+        if (hasStmt) {
+          const dataUrl = await fileToJpeg(stmtInput.files[0]);
+          form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
+        }
+        if (hasAnsImg) {
+          const dataUrl = await fileToJpeg(epAnsInput.files[0]);
+          form.append('answer_image', dataUrlToBlob(dataUrl), 'answer-key.jpg');
+        }
       } else {
         form = {
-          type: mask.querySelector('#ep-type').value,
+          type: nextType,
           title: mask.querySelector('#ep-title').value,
           answer_text: mask.querySelector('#ep-answer').value,
-          rubric: mask.querySelector('#ep-rubric').value
+          rubric: mask.querySelector('#ep-rubric').value,
+          clear_answer_image: clearAnsImg
         };
       }
-      await API.aput('/api/admin/problems/' + id, form, hasFile);
+      await API.aput('/api/admin/problems/' + id, form, isForm);
       toast('已保存');
       closeModal();
       await renderProblems();
@@ -464,20 +563,29 @@ document.getElementById('p-create').addEventListener('click', async () => {
   if (!cid) { toast('请先选择比赛', false); return; }
   const type = document.getElementById('p-type').value;
   const title = document.getElementById('p-title').value;
-  const fileInput = document.getElementById('p-stmt');
-  const hasFile = fileInput.files.length > 0;
+  const stmtInput = document.getElementById('p-stmt');
+  const ansImgInput = document.getElementById('p-ans-img');
+  const hasStmt = stmtInput.files.length > 0;
+  const hasAnsImg = type !== 'choice' && ansImgInput.files.length > 0;
+  const isForm = hasStmt || hasAnsImg;
   try {
     let payload;
-    if (hasFile) {
-      toast('正在压缩上传题面…');
-      const dataUrl = await fileToJpeg(fileInput.files[0]);
+    if (isForm) {
+      toast('正在压缩上传图片…');
       const form = new FormData();
       form.append('contest_id', String(cid));
       form.append('type', type);
       form.append('title', title);
       form.append('answer_text', document.getElementById('p-answer').value);
       form.append('rubric', document.getElementById('p-rubric').value);
-      form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
+      if (hasStmt) {
+        const dataUrl = await fileToJpeg(stmtInput.files[0]);
+        form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
+      }
+      if (hasAnsImg) {
+        const dataUrl = await fileToJpeg(ansImgInput.files[0]);
+        form.append('answer_image', dataUrlToBlob(dataUrl), 'answer-key.jpg');
+      }
       payload = form;
     } else {
       payload = {
@@ -486,12 +594,14 @@ document.getElementById('p-create').addEventListener('click', async () => {
         rubric: document.getElementById('p-rubric').value
       };
     }
-    const created = await API.apost('/api/admin/problems', payload, hasFile);
+    const created = await API.apost('/api/admin/problems', payload, isForm);
     toast(`题目 ${created.letter} 已添加`);
     document.getElementById('p-title').value = '';
     document.getElementById('p-answer').value = '';
     document.getElementById('p-rubric').value = '';
-    fileInput.value = '';
+    stmtInput.value = '';
+    ansImgInput.value = '';
+    resetAddAnsPreview();
     await renderProblems();
     await refreshJudgeProblems();
   } catch (err) { handleErr(err); }
@@ -654,23 +764,27 @@ function renderAdminBoardView() {
 
   const rows = sb.rows.map(r => {
     const cells = sb.problems.map(p => {
-      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0 };
+      const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0, attempts: 0 };
+      const hasSub = Boolean(d.solved || d.wrongs > 0 || d.pending > 0 || d.attempts > 0);
+      const clickableAttr = hasSub ? ` data-sub-user="${r.userId}" data-sub-prob="${p.id}" role="button" tabindex="0"` : '';
+      const clickCls = hasSub ? ' clickable' : '';
+      const clickTip = hasSub ? ' · 点击查看提交详情' : '';
       let inner;
       if (d.solved) {
         const isFb = sb.firstBlood && sb.firstBlood[p.id] === r.userId;
-        const cls = isFb ? 'b-tile fb' : 'b-tile ac';
+        const cls = (isFb ? 'b-tile fb' : 'b-tile ac') + clickCls;
         const plus = d.wrongs > 0 ? `+${d.wrongs}` : '+';
         const showTime = d.wrongs > 0 ? (d.rawTime || d.time) : d.time;
-        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}`;
-        inner = `<span class="${cls}" title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
+        const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}${clickTip}`;
+        inner = `<span class="${cls}"${clickableAttr} title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
       } else if (d.pending > 0) {
-        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}`;
+        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
         inner = d.wrongs > 0
-          ? `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
-          : `<span class="b-tile pend" title="${esc(tip)}"><span class="b-main">…</span></span>`;
+          ? `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
+          : `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">…</span></span>`;
       } else if (d.wrongs > 0) {
-        const tip = `未通过（错误 ${d.wrongs} 次）`;
-        inner = `<span class="b-tile wa" title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
+        const tip = `未通过（错误 ${d.wrongs} 次）${clickTip}`;
+        inner = `<span class="b-tile wa${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">-${d.wrongs}</span></span>`;
       } else {
         inner = `<span class="b-none" title="未提交">·</span>`;
       }
@@ -680,10 +794,11 @@ function renderAdminBoardView() {
     const rankHtml = r.solved > 0 && r.rank <= 3
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
+    const userClickable = r.totalSubs == null || r.totalSubs > 0;
     return `
       <tr>
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}"><span class="name-wrap"><span class="name-text">${esc(r.username)}</span></span></td>
+        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span></span></td>
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -718,6 +833,19 @@ function renderAdminBoardView() {
       renderJudge();
     });
   });
+  const openTarget = target => openBoardSubmissionsModal({
+    contest: sb.contest,
+    scoreboard: sb,
+    userId: target.dataset.subUser ? parseInt(target.dataset.subUser, 10) : null,
+    problemId: target.dataset.subProb ? parseInt(target.dataset.subProb, 10) : null,
+    adminMode: true
+  });
+  el.querySelectorAll('[data-sub-user]').forEach(node => {
+    node.addEventListener('click', () => openTarget(node));
+    node.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTarget(node); }
+    });
+  });
 }
 
 /* ================= 判题中心 ================= */
@@ -744,7 +872,18 @@ async function fetchSubmissions(params) {
 
 function submissionCard(s) {
   const meta = (() => { try { return JSON.parse(s.judge_meta || '{}'); } catch { return {}; } })();
-  const metaLine = [meta.provider, meta.model, meta.latencyMs != null ? `${meta.latencyMs}ms` : ''].filter(Boolean).join(' · ');
+  const imgs = submissionImages(s);
+  const metaLine = [
+    meta.provider,
+    meta.model,
+    meta.latencyMs != null ? `${meta.latencyMs}ms` : '',
+    imgs.length > 1 ? `共 ${imgs.length} 张图` : ''
+  ].filter(Boolean).join(' · ');
+  const imgsHtml = imgs.length
+    ? `<div class="sub-imgs">${imgs.map((f, idx) =>
+        `<div class="sub-img-wrap">${imgs.length > 1 ? `<span class="sub-img-idx">${idx + 1}/${imgs.length}</span>` : ''}<img class="img" src="${tokenUrlAdmin(`/api/files/submissions/${encodeURIComponent(f)}`)}" alt="提交图片 ${idx + 1}"></div>`
+      ).join('')}</div>`
+    : '';
   return `
     <div class="sub-card" data-id="${s.id}">
       <div class="head">
@@ -755,7 +894,7 @@ function submissionCard(s) {
         ${metaLine ? `<span>${esc(metaLine)}</span>` : ''}
       </div>
       ${s.answer_text ? `<div style="font-size:14px">答案：<b>${esc(s.answer_text)}</b></div>` : ''}
-      ${s.answer_image ? `<img class="img" src="${tokenUrlAdmin(`/api/files/submissions/${encodeURIComponent(s.answer_image)}`)}" alt="提交图片">` : ''}
+      ${imgsHtml}
       ${s.judge_reason ? `<div class="reason">判题理由：${esc(s.judge_reason)}</div>` : ''}
       <div class="ops">
         <button class="btn green sm" data-act="AC">判为 AC</button>
@@ -792,10 +931,14 @@ function bindSubCards(root) {
       if (!confirm('删除该提交？')) return;
       try { await API.adel('/api/admin/submissions/' + id); toast('已删除'); renderJudge(); } catch (err) { handleErr(err); }
     });
-    const img = card.querySelector('.img');
-    if (img) img.addEventListener('click', e => {
-      img.style.maxWidth = img.style.maxWidth === '100%' ? '320px' : '100%';
-      img.style.maxHeight = img.style.maxHeight === '100%' ? '220px' : '100%';
+    card.querySelectorAll('.img').forEach(img => {
+      img.addEventListener('click', () => {
+        const zoomed = img.dataset.zoomed === '1';
+        img.dataset.zoomed = zoomed ? '0' : '1';
+        img.style.maxWidth = zoomed ? '320px' : '100%';
+        img.style.maxHeight = zoomed ? '220px' : 'none';
+        img.style.cursor = zoomed ? 'zoom-in' : 'zoom-out';
+      });
     });
   });
 }

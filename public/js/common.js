@@ -1,7 +1,7 @@
 'use strict';
 
 // 前端版本号（页面底部展示，便于确认加载的是否为新版）
-const AC_VERSION = '0.6.0';
+const AC_VERSION = '0.6.3';
 
 /* ---------- 通用请求封装 ----------
  * 选手令牌与管理令牌分开存储，互不覆盖：
@@ -96,25 +96,45 @@ function verdictChip(v) {
 /* ---------- 图片压缩（统一转 JPEG，控制体积） ---------- */
 function fileToJpeg(file, maxDim = 1600, quality = 0.85) {
   return new Promise((resolve, reject) => {
+    const loadFromUrl = (url, shouldRevoke) => {
+      const cleanup = () => { if (shouldRevoke) URL.revokeObjectURL(url); };
+      const img = new Image();
+      img.onerror = () => { cleanup(); reject(new Error('无法解析图片')); };
+      img.onload = () => {
+        try {
+          const srcW = img.naturalWidth || img.width;
+          const srcH = img.naturalHeight || img.height;
+          if (!srcW || !srcH) { cleanup(); reject(new Error('无法解析图片')); return; }
+          const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+          const w = Math.max(1, Math.round(srcW * scale));
+          const h = Math.max(1, Math.round(srcH * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w; canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) { cleanup(); reject(new Error('浏览器不支持图片处理')); return; }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          cleanup();
+          resolve(dataUrl);
+        } catch {
+          cleanup();
+          reject(new Error('图片处理失败，请重试'));
+        }
+      };
+      img.src = url;
+    };
+
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        loadFromUrl(URL.createObjectURL(file), true);
+        return;
+      } catch { /* 回退 FileReader */ }
+    }
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('读取文件失败'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('无法解析图片'));
-      img.onload = () => {
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.src = reader.result;
-    };
+    reader.onload = () => loadFromUrl(reader.result, false);
     reader.readAsDataURL(file);
   });
 }
@@ -149,6 +169,7 @@ function openModal(html, opts) {
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   mask.innerHTML = `<div class="modal">${html}</div>`;
+  if (opts && typeof opts.onClose === 'function') mask._onClose = opts.onClose;
   if (closable) {
     mask.addEventListener('click', e => { if (e.target === mask) closeModal(); });
   }
@@ -156,7 +177,27 @@ function openModal(html, opts) {
   return mask;
 }
 function closeModal() {
-  document.querySelectorAll('.modal-mask').forEach(m => m.remove());
+  document.querySelectorAll('.modal-mask').forEach(m => {
+    if (typeof m._onClose === 'function') {
+      const fn = m._onClose;
+      m._onClose = null;
+      try { fn(); } catch { /* 忽略清理异常 */ }
+    }
+    m.remove();
+  });
+}
+
+/* 兼容提取单图（answer_image）与多图（answer_images）文件名列表 */
+function submissionImages(s) {
+  if (!s) return [];
+  if (Array.isArray(s.answer_images) && s.answer_images.length) return s.answer_images.filter(Boolean);
+  if (typeof s.answer_images === 'string' && s.answer_images.trim()) {
+    try {
+      const arr = JSON.parse(s.answer_images);
+      if (Array.isArray(arr) && arr.length) return arr.filter(Boolean);
+    } catch { /* 回退到单图字段 */ }
+  }
+  return s.answer_image ? [s.answer_image] : [];
 }
 
 /* 带 token 的图片地址（<img> 无法带请求头） */
@@ -167,4 +208,990 @@ function tokenUrl(url) {
 function tokenUrlAdmin(url) {
   const t = API.adminToken();
   return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t || '');
+}
+
+/* ---------- 独立图片裁剪弹窗（支持鼠标 / 触屏 / 手写笔框选、微调、90° 旋转与还原原图） ---------- */
+function closeImageCropper() {
+  document.querySelectorAll('.crop-mask').forEach(m => {
+    if (typeof m._cancelCrop === 'function') {
+      const fn = m._cancelCrop;
+      m._cancelCrop = null;
+      try { fn(); } catch { /* 忽略 */ }
+    } else {
+      m.remove();
+    }
+  });
+}
+
+function openImageCropper(file, opts) {
+  closeImageCropper();
+  const origFile = (opts && opts.origFile) || file;
+  const canRestore = Boolean(opts && opts.canRestore);
+
+  return new Promise(resolve => {
+    const mask = document.createElement('div');
+    mask.className = 'crop-mask';
+    mask.innerHTML = `
+      <div class="crop-modal" role="dialog" aria-modal="true" aria-label="裁剪图片">
+        <div class="crop-head">
+          <div>
+            <h2>截取本题区域</h2>
+            <p class="crop-sub">拖动选框可移动，拖动四角或四边可调整范围，只保留当前题目的解答内容</p>
+          </div>
+          <span class="crop-dim" id="crop-dim">加载中…</span>
+        </div>
+        <div class="crop-stage" id="crop-stage">
+          <div class="crop-wrap hidden" id="crop-wrap">
+            <canvas class="crop-canvas" id="crop-canvas"></canvas>
+            <div class="crop-box" id="crop-box" data-mode="move">
+              <div class="crop-grid"></div>
+              <span class="crop-handle nw" data-mode="nw" aria-label="调整左上角"></span>
+              <span class="crop-handle ne" data-mode="ne" aria-label="调整右上角"></span>
+              <span class="crop-handle sw" data-mode="sw" aria-label="调整左下角"></span>
+              <span class="crop-handle se" data-mode="se" aria-label="调整右下角"></span>
+              <span class="crop-handle n" data-mode="n" aria-label="调整上边"></span>
+              <span class="crop-handle s" data-mode="s" aria-label="调整下边"></span>
+              <span class="crop-handle w" data-mode="w" aria-label="调整左边"></span>
+              <span class="crop-handle e" data-mode="e" aria-label="调整右边"></span>
+            </div>
+          </div>
+          <div class="crop-loading" id="crop-loading">正在加载图片…</div>
+        </div>
+        <div class="crop-tools">
+          <div class="crop-tool-group">
+            <button type="button" class="btn ghost sm" id="crop-rot-l">左转 90°</button>
+            <button type="button" class="btn ghost sm" id="crop-rot-r">右转 90°</button>
+            <button type="button" class="btn ghost sm" id="crop-full">全选整图</button>
+            <button type="button" class="btn ghost sm${canRestore ? '' : ' hidden'}" id="crop-restore">还原原图</button>
+          </div>
+          <div class="crop-tool-group">
+            <button type="button" class="btn ghost" id="crop-cancel">取消</button>
+            <button type="button" class="btn" id="crop-apply" disabled>应用裁剪</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(mask);
+
+    const stage = mask.querySelector('#crop-stage');
+    const wrap = mask.querySelector('#crop-wrap');
+    const canvas = mask.querySelector('#crop-canvas');
+    const boxEl = mask.querySelector('#crop-box');
+    const dimEl = mask.querySelector('#crop-dim');
+    const loadingEl = mask.querySelector('#crop-loading');
+    const applyBtn = mask.querySelector('#crop-apply');
+    const restoreBtn = mask.querySelector('#crop-restore');
+
+    const MAX_WORK_DIM = 2048;
+    let sourceImg = null;
+    let currentSourceFile = file;
+    let rotation = 0; // 0 | 90 | 180 | 270
+    let workW = 0;
+    let workH = 0;
+    let box = { x: 0.05, y: 0.05, w: 0.9, h: 0.9 };
+    let restoredToOrig = false;
+    let settled = false;
+    let activeDrag = null;
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+    const updateBoxUi = () => {
+      boxEl.style.left = (box.x * 100) + '%';
+      boxEl.style.top = (box.y * 100) + '%';
+      boxEl.style.width = (box.w * 100) + '%';
+      boxEl.style.height = (box.h * 100) + '%';
+      if (workW && workH) {
+        const pxW = Math.max(1, Math.round(box.w * workW));
+        const pxH = Math.max(1, Math.round(box.h * workH));
+        dimEl.textContent = `选区 ${pxW} × ${pxH} px`;
+      }
+    };
+
+    const fitCanvasDisplay = () => {
+      if (!workW || !workH) return;
+      const availW = Math.max(180, stage.clientWidth - 44);
+      const availH = Math.max(180, Math.min(window.innerHeight * 0.52, 500));
+      const scale = Math.min(availW / workW, availH / workH, 1);
+      const dispW = Math.max(1, Math.round(workW * scale));
+      const dispH = Math.max(1, Math.round(workH * scale));
+      canvas.style.width = dispW + 'px';
+      canvas.style.height = dispH + 'px';
+      wrap.style.width = dispW + 'px';
+      wrap.style.height = dispH + 'px';
+    };
+
+    const renderWorkCanvas = resetBoxMode => {
+      if (!sourceImg) return;
+      const srcW = sourceImg.naturalWidth || sourceImg.width;
+      const srcH = sourceImg.naturalHeight || sourceImg.height;
+      const scale = Math.min(1, MAX_WORK_DIM / Math.max(srcW, srcH));
+      const baseW = Math.max(1, Math.round(srcW * scale));
+      const baseH = Math.max(1, Math.round(srcH * scale));
+      const swap = rotation === 90 || rotation === 270;
+      workW = swap ? baseH : baseW;
+      workH = swap ? baseW : baseH;
+      canvas.width = workW;
+      canvas.height = workH;
+      const ctx = canvas.getContext('2d');
+      ctx.save();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, workW, workH);
+      ctx.translate(workW / 2, workH / 2);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.drawImage(sourceImg, -baseW / 2, -baseH / 2, baseW, baseH);
+      ctx.restore();
+      if (resetBoxMode === 'full') box = { x: 0, y: 0, w: 1, h: 1 };
+      else if (resetBoxMode === 'inset') box = { x: 0.05, y: 0.05, w: 0.9, h: 0.9 };
+      fitCanvasDisplay();
+      updateBoxUi();
+    };
+
+    const loadFileIntoCropper = (targetFile, resetBoxMode) => {
+      applyBtn.disabled = true;
+      wrap.classList.add('hidden');
+      loadingEl.classList.remove('hidden');
+      const objUrl = URL.createObjectURL(targetFile);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        if (settled) return;
+        sourceImg = img;
+        currentSourceFile = targetFile;
+        rotation = 0;
+        loadingEl.classList.add('hidden');
+        wrap.classList.remove('hidden');
+        renderWorkCanvas(resetBoxMode);
+        applyBtn.disabled = false;
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        if (settled) return;
+        toast('无法加载该图片进行裁剪', false);
+        finish(null);
+      };
+      img.src = objUrl;
+    };
+
+    const onPointerMove = e => {
+      if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
+      e.preventDefault();
+      const { mode, rect, startX, startY, startBox, anchorX, anchorY } = activeDrag;
+      const minW = Math.min(0.5, Math.max(24 / rect.width, 16 / workW, 0.04));
+      const minH = Math.min(0.5, Math.max(24 / rect.height, 16 / workH, 0.04));
+      const dx = (e.clientX - startX) / rect.width;
+      const dy = (e.clientY - startY) / rect.height;
+
+      if (mode === 'move') {
+        box.x = clamp(startBox.x + dx, 0, 1 - startBox.w);
+        box.y = clamp(startBox.y + dy, 0, 1 - startBox.h);
+      } else if (mode === 'new') {
+        if (Math.hypot(e.clientX - startX, e.clientY - startY) < 6) return;
+        const curX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+        const curY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+        let nx = Math.min(anchorX, curX);
+        let ny = Math.min(anchorY, curY);
+        let nw = Math.max(minW, Math.abs(curX - anchorX));
+        let nh = Math.max(minH, Math.abs(curY - anchorY));
+        if (nx + nw > 1) nx = Math.max(0, 1 - nw);
+        if (ny + nh > 1) ny = Math.max(0, 1 - nh);
+        box = { x: nx, y: ny, w: Math.min(1, nw), h: Math.min(1, nh) };
+      } else {
+        const right = startBox.x + startBox.w;
+        const bottom = startBox.y + startBox.h;
+        let nx = startBox.x, ny = startBox.y, nw = startBox.w, nh = startBox.h;
+        if (mode.includes('w')) {
+          nx = clamp(startBox.x + dx, 0, right - minW);
+          nw = right - nx;
+        }
+        if (mode.includes('e')) {
+          nw = clamp(right + dx, startBox.x + minW, 1) - startBox.x;
+        }
+        if (mode.includes('n')) {
+          ny = clamp(startBox.y + dy, 0, bottom - minH);
+          nh = bottom - ny;
+        }
+        if (mode.includes('s')) {
+          nh = clamp(bottom + dy, startBox.y + minH, 1) - startBox.y;
+        }
+        box = { x: nx, y: ny, w: nw, h: nh };
+      }
+      updateBoxUi();
+    };
+
+    const endDrag = e => {
+      if (!activeDrag || (e && e.pointerId !== activeDrag.pointerId)) return;
+      activeDrag = null;
+    };
+
+    wrap.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (activeDrag) return;
+      const rect = wrap.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      e.preventDefault();
+      const target = e.target.closest('[data-mode]');
+      const mode = target ? target.dataset.mode : 'new';
+      activeDrag = {
+        pointerId: e.pointerId,
+        mode,
+        rect,
+        startX: e.clientX,
+        startY: e.clientY,
+        startBox: { ...box },
+        anchorX: clamp((e.clientX - rect.left) / rect.width, 0, 1),
+        anchorY: clamp((e.clientY - rect.top) / rect.height, 0, 1)
+      };
+    });
+
+    const onKeyDown = e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(null);
+      }
+    };
+    const onResize = () => fitCanvasDisplay();
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      activeDrag = null;
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      mask._cancelCrop = null;
+      mask.remove();
+      resolve(result);
+    };
+    mask._cancelCrop = () => finish(null);
+
+    mask.addEventListener('click', e => { if (e.target === mask) finish(null); });
+    mask.querySelector('#crop-cancel').addEventListener('click', () => finish(null));
+    mask.querySelector('#crop-rot-l').addEventListener('click', () => {
+      rotation = (rotation + 270) % 360;
+      renderWorkCanvas('full');
+    });
+    mask.querySelector('#crop-rot-r').addEventListener('click', () => {
+      rotation = (rotation + 90) % 360;
+      renderWorkCanvas('full');
+    });
+    mask.querySelector('#crop-full').addEventListener('click', () => {
+      box = { x: 0, y: 0, w: 1, h: 1 };
+      updateBoxUi();
+    });
+    if (restoreBtn) {
+      restoreBtn.addEventListener('click', () => {
+        restoredToOrig = true;
+        restoreBtn.classList.add('hidden');
+        loadFileIntoCropper(origFile, 'full');
+        toast('已恢复原图，可重新框选或点击「应用裁剪」保存');
+      });
+    }
+
+    applyBtn.addEventListener('click', async () => {
+      if (!workW || !workH) return;
+      applyBtn.disabled = true;
+      try {
+        const isFullBox = box.x <= 0.002 && box.y <= 0.002 && box.w >= 0.996 && box.h >= 0.996;
+        // 还原原图后未旋转且保持全图时，直接无损恢复原始文件
+        if (restoredToOrig && rotation === 0 && isFullBox) {
+          finish({ file: origFile, restored: true });
+          return;
+        }
+        const sx = Math.max(0, Math.round(box.x * workW));
+        const sy = Math.max(0, Math.round(box.y * workH));
+        const sw = Math.max(1, Math.min(workW - sx, Math.round(box.w * workW)));
+        const sh = Math.max(1, Math.min(workH - sy, Math.round(box.h * workH)));
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = sw;
+        outCanvas.height = sh;
+        const outCtx = outCanvas.getContext('2d');
+        outCtx.fillStyle = '#ffffff';
+        outCtx.fillRect(0, 0, sw, sh);
+        outCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        const blob = await new Promise((res, rej) => {
+          if (typeof outCanvas.toBlob === 'function') {
+            outCanvas.toBlob(b => (b ? res(b) : rej(new Error('导出裁剪图片失败'))), 'image/jpeg', 0.92);
+          } else {
+            try { res(dataUrlToBlob(outCanvas.toDataURL('image/jpeg', 0.92))); } catch (err) { rej(err); }
+          }
+        });
+        const baseName = ((currentSourceFile && currentSourceFile.name) || 'image').replace(/\.[^.]+$/, '');
+        const croppedFile = new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+        finish({ file: croppedFile, restored: false });
+      } catch (err) {
+        toast((err && err.message) || '裁剪失败，请重试', false);
+        applyBtn.disabled = false;
+      }
+    });
+
+    loadFileIntoCropper(file, 'inset');
+  });
+}
+
+/* ---------- 独立手写画板弹窗（适配平板手写笔 / 触屏 / 鼠标，支持直接写过程并提交） ---------- */
+function closeDrawingBoard() {
+  document.querySelectorAll('.draw-mask').forEach(m => {
+    if (typeof m._closeBoard === 'function') {
+      const fn = m._closeBoard;
+      m._closeBoard = null;
+      try { fn(); } catch { /* 忽略 */ }
+    } else {
+      m.remove();
+    }
+  });
+}
+
+function openDrawingBoard(opts) {
+  closeDrawingBoard();
+  const title = (opts && opts.title) || '手写画板';
+  const problem = (opts && opts.problem) || null;
+  const statementUrl = (opts && opts.statementUrl) || '';
+  const existingCount = Math.max(0, parseInt((opts && opts.existingCount) || 0, 10) || 0);
+  const draft = (opts && opts.draft) || null;
+  const onDraftChange = opts && typeof opts.onDraftChange === 'function' ? opts.onDraftChange : null;
+
+  const isPortraitViewport = window.innerHeight > window.innerWidth * 1.05;
+  const boardW = (draft && draft.boardW) || (isPortraitViewport ? 1080 : 1600);
+  const boardH = (draft && draft.boardH) || (isPortraitViewport ? 1350 : 1080);
+
+  return new Promise(resolve => {
+    const mask = document.createElement('div');
+    mask.className = 'draw-mask';
+    const directLabel = existingCount > 0 ? `一并提交（共 ${existingCount + 1} 张）` : '直接提交';
+    const probTitle = problem
+      ? `${problem.letter ? `${problem.letter}. ` : ''}${problem.title || '题目'}`
+      : title.replace(/^手写画板\s*·\s*/, '');
+    const probType = problem && problem.typeName ? problem.typeName : '';
+    mask.innerHTML = `
+      <div class="draw-modal" role="dialog" aria-modal="true" aria-label="手写画板">
+        <div class="draw-head">
+          <div class="draw-title-wrap">
+            <h2>${esc(title)}</h2>
+            <span class="draw-hint">支持手写笔、触屏或鼠标书写，提交自动导出高清白底图</span>
+          </div>
+          <div class="draw-head-ops">
+            <button type="button" class="btn ghost sm" id="draw-toggle-stmt">隐藏题目</button>
+            <button type="button" class="btn ghost sm" id="draw-close">暂存关闭</button>
+          </div>
+        </div>
+        <div class="draw-toolbar">
+          <div class="draw-group">
+            <button type="button" class="draw-tool active" id="draw-tool-pen" data-tool="pen">画笔</button>
+            <button type="button" class="draw-tool" id="draw-tool-eraser" data-tool="eraser">橡皮</button>
+          </div>
+          <div class="draw-group draw-colors" aria-label="画笔颜色">
+            <button type="button" class="draw-color active" data-color="#111827" style="background:#111827" title="黑色"></button>
+            <button type="button" class="draw-color" data-color="#1d4ed8" style="background:#1d4ed8" title="蓝色"></button>
+            <button type="button" class="draw-color" data-color="#dc2626" style="background:#dc2626" title="红色"></button>
+          </div>
+          <div class="draw-group draw-size-control" aria-label="画笔与橡皮大小">
+            <span class="draw-size-label" id="draw-size-label">画笔</span>
+            <input type="range" class="draw-size-range" id="draw-size-range" min="2" max="40" step="1" value="6" aria-label="调整画笔或橡皮大小">
+            <span class="draw-size-preview" title="当前大小预览"><i class="draw-size-dot" id="draw-size-dot"></i></span>
+            <span class="draw-size-val" id="draw-size-val">6px</span>
+          </div>
+          <div class="draw-group">
+            <button type="button" class="draw-tool" id="draw-grid-btn" title="切换辅助方格底纹（仅辅助对齐，导出仍为纯白底）">方格纸</button>
+            <button type="button" class="draw-tool draw-pen-only" id="draw-pen-only" title="仅响应手写笔输入，防止手掌误触">仅手写笔</button>
+          </div>
+          <div class="draw-group draw-spacer-left">
+            <button type="button" class="draw-tool" id="draw-undo" disabled>撤销</button>
+            <button type="button" class="draw-tool" id="draw-redo" disabled>重做</button>
+            <button type="button" class="draw-tool danger" id="draw-clear" disabled>清空</button>
+          </div>
+        </div>
+        <div class="draw-body">
+          <aside class="draw-problem-pane" id="draw-stmt-wrap" aria-label="对应题目">
+            <div class="draw-problem-head">
+              <div class="draw-problem-title">${esc(probTitle)}</div>
+              ${probType ? `<span class="chip upcoming">${esc(probType)}</span>` : ''}
+            </div>
+            <div class="draw-problem-body">
+              ${statementUrl
+                ? `<img class="draw-stmt-img" id="draw-stmt-img" src="${esc(statementUrl)}" alt="题面图片" title="点击放大/还原题面"><div class="draw-stmt-tip">点击题面图片可放大查看</div>`
+                : '<div class="draw-stmt-empty">本题未上传题面图片</div>'}
+            </div>
+          </aside>
+          <div class="draw-canvas-pane">
+            <div class="draw-stage" id="draw-stage">
+              <div class="draw-paper" id="draw-paper">
+                <canvas class="draw-canvas" id="draw-canvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="draw-foot">
+          <span class="draw-status" id="draw-status">可在画板上直接写解题步骤或最终答案</span>
+          <div class="draw-foot-actions">
+            <button type="button" class="btn ghost" id="draw-add">加入提交列表</button>
+            <button type="button" class="btn" id="draw-submit">${esc(directLabel)}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(mask);
+
+    const stage = mask.querySelector('#draw-stage');
+    const paper = mask.querySelector('#draw-paper');
+    const canvas = mask.querySelector('#draw-canvas');
+    const ctx = canvas.getContext('2d');
+    const undoBtn = mask.querySelector('#draw-undo');
+    const redoBtn = mask.querySelector('#draw-redo');
+    const clearBtn = mask.querySelector('#draw-clear');
+    const gridBtn = mask.querySelector('#draw-grid-btn');
+    const penOnlyBtn = mask.querySelector('#draw-pen-only');
+    const sizeLabelEl = mask.querySelector('#draw-size-label');
+    const sizeRangeEl = mask.querySelector('#draw-size-range');
+    const sizeDotEl = mask.querySelector('#draw-size-dot');
+    const sizeValEl = mask.querySelector('#draw-size-val');
+    const statusEl = mask.querySelector('#draw-status');
+    const addBtn = mask.querySelector('#draw-add');
+    const submitBtn = mask.querySelector('#draw-submit');
+    const stmtToggleBtn = mask.querySelector('#draw-toggle-stmt');
+    const stmtWrap = mask.querySelector('#draw-stmt-wrap');
+    const stmtImgEl = mask.querySelector('#draw-stmt-img');
+
+    canvas.width = boardW;
+    canvas.height = boardH;
+
+    let strokes = draft && Array.isArray(draft.strokes)
+      ? draft.strokes.map(s => ({ ...s, points: s.points.map(pt => ({ ...pt })) }))
+      : [];
+    let redoStack = [];
+    let clearedBackup = null;
+    let tool = 'pen';
+    let color = '#111827';
+    let penWidth = 6;
+    let eraserWidth = 48;
+    let showGrid = false;
+    let penOnly = false;
+    let activePointerId = null;
+    let currentStroke = null;
+    let settled = false;
+
+    const saveDraft = () => {
+      if (!onDraftChange) return;
+      if (!strokes.length) { onDraftChange(null); return; }
+      onDraftChange({
+        boardW,
+        boardH,
+        strokes: strokes.map(s => ({ ...s, points: s.points.map(pt => ({ ...pt })) }))
+      });
+    };
+
+    const hasInk = () => strokes.some(s => s.tool === 'pen' && s.points.length > 0);
+
+    const updateToolbarState = () => {
+      undoBtn.disabled = strokes.length === 0 && !clearedBackup;
+      redoBtn.disabled = redoStack.length === 0;
+      clearBtn.disabled = strokes.length === 0;
+      if (statusEl) {
+        statusEl.textContent = strokes.length
+          ? `已书写 ${strokes.length} 笔${penOnly ? ' · 仅手写笔模式已开启' : ''}`
+          : `可在画板上直接写解题步骤或最终答案${penOnly ? ' · 仅手写笔模式已开启' : ''}`;
+      }
+    };
+
+    const fitPaperDisplay = () => {
+      const availW = Math.max(220, stage.clientWidth - 20);
+      const availH = Math.max(200, stage.clientHeight - 20);
+      const scale = Math.min(availW / boardW, availH / boardH);
+      const dispW = Math.max(1, Math.round(boardW * scale));
+      const dispH = Math.max(1, Math.round(boardH * scale));
+      paper.style.width = dispW + 'px';
+      paper.style.height = dispH + 'px';
+      canvas.style.width = dispW + 'px';
+      canvas.style.height = dispH + 'px';
+    };
+
+    const drawStroke = (targetCtx, stroke, isExport) => {
+      const pts = stroke.points;
+      if (!pts || !pts.length) return;
+      targetCtx.save();
+      targetCtx.lineCap = 'round';
+      targetCtx.lineJoin = 'round';
+      const w = stroke.width;
+      if (stroke.tool === 'eraser') {
+        if (isExport) {
+          targetCtx.globalCompositeOperation = 'source-over';
+          targetCtx.strokeStyle = '#ffffff';
+          targetCtx.fillStyle = '#ffffff';
+        } else {
+          // 屏幕绘制使用透明擦除，确保下方可选的方格底纹不被白块遮挡
+          targetCtx.globalCompositeOperation = 'destination-out';
+          targetCtx.strokeStyle = 'rgba(0,0,0,1)';
+          targetCtx.fillStyle = 'rgba(0,0,0,1)';
+        }
+      } else {
+        targetCtx.globalCompositeOperation = 'source-over';
+        targetCtx.strokeStyle = stroke.color;
+        targetCtx.fillStyle = stroke.color;
+      }
+      targetCtx.lineWidth = w;
+      if (pts.length === 1) {
+        targetCtx.beginPath();
+        targetCtx.arc(pts[0].x, pts[0].y, w / 2, 0, Math.PI * 2);
+        targetCtx.fill();
+        targetCtx.restore();
+        return;
+      }
+      targetCtx.beginPath();
+      targetCtx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const midX = (pts[i].x + pts[i + 1].x) / 2;
+        const midY = (pts[i].y + pts[i + 1].y) / 2;
+        targetCtx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+      }
+      const last = pts[pts.length - 1];
+      targetCtx.lineTo(last.x, last.y);
+      targetCtx.stroke();
+      targetCtx.restore();
+    };
+
+    const redrawAll = () => {
+      ctx.clearRect(0, 0, boardW, boardH);
+      for (const s of strokes) drawStroke(ctx, s, false);
+      if (currentStroke) drawStroke(ctx, currentStroke, false);
+    };
+
+    const pointFromEvent = e => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: ((e.clientX - rect.left) / rect.width) * boardW,
+        y: ((e.clientY - rect.top) / rect.height) * boardH
+      };
+    };
+
+    const shouldIgnorePointer = e => {
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return true;
+      if (penOnly && e.pointerType === 'touch') return true;
+      if (e.pointerType === 'touch') {
+        if (e.isPrimary === false) return true;
+        if ((e.width && e.width > 45) || (e.height && e.height > 45)) return true;
+      }
+      return false;
+    };
+
+    canvas.addEventListener('pointerdown', e => {
+      if (activePointerId !== null || shouldIgnorePointer(e)) return;
+      e.preventDefault();
+      activePointerId = e.pointerId;
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+      clearedBackup = null;
+      redoStack = [];
+      const pt = pointFromEvent(e);
+      currentStroke = { tool, color, width: tool === 'eraser' ? eraserWidth : penWidth, points: [pt] };
+      drawStroke(ctx, currentStroke, false);
+      updateToolbarState();
+    });
+
+    const onPointerMove = e => {
+      if (activePointerId === null || e.pointerId !== activePointerId || !currentStroke) return;
+      e.preventDefault();
+      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+      const list = events && events.length ? events : [e];
+      let added = false;
+      for (const ev of list) {
+        const pt = pointFromEvent(ev);
+        const prev = currentStroke.points[currentStroke.points.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 1.2) {
+          currentStroke.points.push(pt);
+          added = true;
+        }
+      }
+      if (added) redrawAll();
+    };
+
+    const endStroke = e => {
+      if (activePointerId === null || (e && e.pointerId !== activePointerId)) return;
+      activePointerId = null;
+      if (currentStroke) {
+        strokes.push(currentStroke);
+        currentStroke = null;
+        redrawAll();
+        saveDraft();
+        updateToolbarState();
+      }
+    };
+
+    const doUndo = () => {
+      if (strokes.length > 0) {
+        redoStack.push(strokes.pop());
+      } else if (clearedBackup) {
+        strokes = clearedBackup;
+        clearedBackup = null;
+      } else {
+        return;
+      }
+      redrawAll();
+      saveDraft();
+      updateToolbarState();
+    };
+
+    const doRedo = () => {
+      if (!redoStack.length) return;
+      strokes.push(redoStack.pop());
+      redrawAll();
+      saveDraft();
+      updateToolbarState();
+    };
+
+    const doClear = () => {
+      if (!strokes.length) return;
+      clearedBackup = strokes;
+      strokes = [];
+      redoStack = [];
+      redrawAll();
+      saveDraft();
+      updateToolbarState();
+      toast('已清空画板（点「撤销」可恢复）');
+    };
+
+    const onKeyDown = e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(null);
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) doRedo();
+        else doUndo();
+      } else if (mod && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        doRedo();
+      }
+    };
+    const onResize = () => fitPaperDisplay();
+    let stageObserver = null;
+    if (typeof ResizeObserver === 'function') {
+      stageObserver = new ResizeObserver(() => fitPaperDisplay());
+      stageObserver.observe(stage);
+    }
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', endStroke);
+    window.addEventListener('pointercancel', endStroke);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (stageObserver) { stageObserver.disconnect(); stageObserver = null; }
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', endStroke);
+      window.removeEventListener('pointercancel', endStroke);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      mask._closeBoard = null;
+      mask.remove();
+      resolve(result);
+    };
+    mask._closeBoard = () => { saveDraft(); finish(null); };
+
+    // 同步大小滑块：画笔（2~40px）与橡皮（10~160px）各自记住上次设置
+    const syncSizeSlider = () => {
+      const isEraser = tool === 'eraser';
+      const min = isEraser ? 10 : 2;
+      const max = isEraser ? 160 : 40;
+      const step = isEraser ? 2 : 1;
+      const val = isEraser ? eraserWidth : penWidth;
+      sizeLabelEl.textContent = isEraser ? '橡皮' : '画笔';
+      sizeRangeEl.min = String(min);
+      sizeRangeEl.max = String(max);
+      sizeRangeEl.step = String(step);
+      sizeRangeEl.value = String(val);
+      sizeValEl.textContent = `${val}px`;
+      const ratio = (val - min) / Math.max(1, max - min);
+      const dotPx = Math.round(4 + ratio * 18);
+      sizeDotEl.style.width = `${dotPx}px`;
+      sizeDotEl.style.height = `${dotPx}px`;
+      sizeDotEl.classList.toggle('eraser', isEraser);
+      sizeDotEl.style.background = isEraser ? '#ffffff' : color;
+    };
+
+    // 工具栏事件绑定
+    mask.querySelectorAll('[data-tool]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        tool = btn.dataset.tool;
+        mask.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('active', b === btn));
+        canvas.classList.toggle('eraser-cursor', tool === 'eraser');
+        syncSizeSlider();
+      });
+    });
+    mask.querySelectorAll('[data-color]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        color = btn.dataset.color;
+        tool = 'pen';
+        mask.querySelectorAll('[data-color]').forEach(b => b.classList.toggle('active', b === btn));
+        mask.querySelector('#draw-tool-pen').classList.add('active');
+        mask.querySelector('#draw-tool-eraser').classList.remove('active');
+        canvas.classList.remove('eraser-cursor');
+        syncSizeSlider();
+      });
+    });
+    sizeRangeEl.addEventListener('input', () => {
+      const val = parseFloat(sizeRangeEl.value);
+      if (!Number.isFinite(val)) return;
+      if (tool === 'eraser') eraserWidth = val;
+      else penWidth = val;
+      syncSizeSlider();
+    });
+    syncSizeSlider();
+    gridBtn.addEventListener('click', () => {
+      showGrid = !showGrid;
+      gridBtn.classList.toggle('active', showGrid);
+      paper.classList.toggle('with-grid', showGrid);
+    });
+    if (penOnlyBtn) {
+      penOnlyBtn.addEventListener('click', () => {
+        penOnly = !penOnly;
+        penOnlyBtn.classList.toggle('active', penOnly);
+        updateToolbarState();
+      });
+    }
+    undoBtn.addEventListener('click', doUndo);
+    redoBtn.addEventListener('click', doRedo);
+    clearBtn.addEventListener('click', doClear);
+    mask.querySelector('#draw-close').addEventListener('click', () => { saveDraft(); finish(null); });
+
+    if (stmtToggleBtn && stmtWrap) {
+      stmtToggleBtn.addEventListener('click', () => {
+        const hidden = stmtWrap.classList.toggle('hidden');
+        stmtToggleBtn.textContent = hidden ? '显示题目' : '隐藏题目';
+        requestAnimationFrame(fitPaperDisplay);
+      });
+    }
+    if (stmtImgEl) {
+      stmtImgEl.addEventListener('click', () => {
+        stmtImgEl.classList.toggle('zoomed');
+      });
+    }
+
+    const exportDrawingFile = async action => {
+      if (!hasInk()) {
+        toast('画板还是空白的，请先写下答案或解题步骤', false);
+        return;
+      }
+      addBtn.disabled = true;
+      submitBtn.disabled = true;
+      try {
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = boardW;
+        outCanvas.height = boardH;
+        const outCtx = outCanvas.getContext('2d');
+        outCtx.fillStyle = '#ffffff';
+        outCtx.fillRect(0, 0, boardW, boardH);
+        for (const s of strokes) drawStroke(outCtx, s, true);
+        const blob = await new Promise((res, rej) => {
+          if (typeof outCanvas.toBlob === 'function') {
+            outCanvas.toBlob(b => (b ? res(b) : rej(new Error('导出画板图片失败'))), 'image/jpeg', 0.92);
+          } else {
+            try { res(dataUrlToBlob(outCanvas.toDataURL('image/jpeg', 0.92))); } catch (err) { rej(err); }
+          }
+        });
+        const file = new File([blob], '手写画板.jpg', { type: 'image/jpeg' });
+        finish({ action, file });
+      } catch (err) {
+        toast((err && err.message) || '导出画板失败，请重试', false);
+        addBtn.disabled = false;
+        submitBtn.disabled = false;
+      }
+    };
+
+    addBtn.addEventListener('click', () => exportDrawingFile('add'));
+    submitBtn.addEventListener('click', () => exportDrawingFile('submit'));
+
+    // 首次布局与恢复草稿绘制
+    requestAnimationFrame(() => {
+      fitPaperDisplay();
+      redrawAll();
+      updateToolbarState();
+    });
+  });
+}
+
+/* ---------- 赛后排行榜提交查看弹窗（参考 Codeforces：点击榜单成绩格 / 选手名查看他人提交） ---------- */
+function openBoardSubmissionsModal(opts) {
+  const contest = opts && opts.contest;
+  const sb = opts && opts.scoreboard;
+  if (!contest || !sb) return;
+  const adminMode = Boolean(opts && opts.adminMode);
+  let curUserId = opts && opts.userId ? String(opts.userId) : '';
+  let curProbId = opts && opts.problemId ? String(opts.problemId) : '';
+  let curVerdict = opts && opts.verdict ? String(opts.verdict) : '';
+  const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
+
+  const userOptions = (sb.rows || []).map(r =>
+    `<option value="${r.userId}" ${String(r.userId) === curUserId ? 'selected' : ''}>#${r.rank} ${esc(r.username)}</option>`
+  ).join('');
+  const probOptions = (sb.problems || []).map(p =>
+    `<option value="${p.id}" ${String(p.id) === curProbId ? 'selected' : ''}>${esc(p.letter)}. ${esc(p.title || '题目')}</option>`
+  ).join('');
+
+  let reqSeq = 0;
+  let onKeyDown = null;
+
+  const mask = openModal(`
+    <div class="sv-head">
+      <div>
+        <h2 id="sv-title">提交详情</h2>
+        <div class="sv-sub" id="sv-count">加载中…</div>
+      </div>
+      <button type="button" class="btn ghost sm" id="sv-close-top">关闭</button>
+    </div>
+    <div class="sv-filters">
+      <select id="sv-user" aria-label="按选手筛选">
+        <option value="">全部选手</option>
+        ${userOptions}
+      </select>
+      <select id="sv-prob" aria-label="按题目筛选">
+        <option value="">全部题目</option>
+        ${probOptions}
+      </select>
+      <select id="sv-verdict" aria-label="按结果筛选">
+        <option value="">全部结果</option>
+        <option value="AC" ${curVerdict === 'AC' ? 'selected' : ''}>AC</option>
+        <option value="WA" ${curVerdict === 'WA' ? 'selected' : ''}>WA</option>
+        <option value="pending" ${curVerdict === 'pending' ? 'selected' : ''}>判题中</option>
+        <option value="error" ${curVerdict === 'error' ? 'selected' : ''}>判题异常</option>
+      </select>
+      <button type="button" class="btn ghost sm" id="sv-refresh">刷新</button>
+    </div>
+    <div class="sv-list" id="sv-list"><div class="empty-tip">正在加载提交记录…</div></div>
+    <div class="actions">
+      <button type="button" class="btn ghost" id="sv-close">关闭</button>
+    </div>
+  `, {
+    onClose: () => {
+      if (onKeyDown) {
+        window.removeEventListener('keydown', onKeyDown);
+        onKeyDown = null;
+      }
+    }
+  });
+  const modalBox = mask.querySelector('.modal');
+  if (modalBox) modalBox.classList.add('sub-viewer-modal');
+
+  onKeyDown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  };
+  window.addEventListener('keydown', onKeyDown);
+
+  const titleEl = mask.querySelector('#sv-title');
+  const countEl = mask.querySelector('#sv-count');
+  const listEl = mask.querySelector('#sv-list');
+  const userSel = mask.querySelector('#sv-user');
+  const probSel = mask.querySelector('#sv-prob');
+  const verdictSel = mask.querySelector('#sv-verdict');
+
+  const updateTitle = () => {
+    const u = curUserId ? (sb.rows || []).find(r => String(r.userId) === curUserId) : null;
+    const p = curProbId ? (sb.problems || []).find(x => String(x.id) === curProbId) : null;
+    if (u && p) titleEl.textContent = `${u.username} · ${p.letter}. ${p.title || '题目'}`;
+    else if (u) titleEl.textContent = `${u.username} 的全部提交`;
+    else if (p) titleEl.textContent = `${p.letter}. ${p.title || '题目'} · 全部提交`;
+    else titleEl.textContent = `${contest.name || '本场'} · 全部提交`;
+  };
+
+  const fmtRelTime = submitMs => {
+    if (!contest.start_time || !submitMs) return '';
+    const mins = Math.max(0, Math.floor((submitMs - contest.start_time) / 60000));
+    return `+${Math.floor(mins / 60)}:${pad2(mins % 60)}`;
+  };
+
+  const loadList = async () => {
+    const seq = ++reqSeq;
+    updateTitle();
+    countEl.textContent = '加载中…';
+    listEl.innerHTML = '<div class="empty-tip">正在加载提交记录…</div>';
+    try {
+      const q = new URLSearchParams();
+      if (adminMode) q.set('contest_id', String(contest.id));
+      if (curUserId) q.set('user_id', curUserId);
+      if (curProbId) q.set('problem_id', curProbId);
+      if (curVerdict) q.set('verdict', curVerdict);
+      const qs = q.toString();
+      const subs = adminMode
+        ? await API.aget('/api/admin/submissions' + (qs ? '?' + qs : ''))
+        : await API.get(`/api/public/contests/${encodeURIComponent(contest.id)}/submissions${qs ? '?' + qs : ''}`);
+      if (seq !== reqSeq || !document.body.contains(mask)) return;
+
+      const isSingleCell = Boolean(curUserId && curProbId);
+      countEl.textContent = `共 ${subs.length} 条提交${isSingleCell ? '（按提交时间先后排列）' : '（按提交时间倒序）'}`;
+      if (!subs.length) {
+        listEl.innerHTML = '<div class="empty-tip">暂无符合条件的提交记录</div>';
+        return;
+      }
+
+      listEl.innerHTML = subs.map((s, idx) => {
+        const imgs = submissionImages(s);
+        const rel = fmtRelTime(s.submit_time);
+        const tag = isSingleCell ? `第 ${idx + 1} 次` : `#${s.id}`;
+        const imgsHtml = imgs.length
+          ? `<div class="sub-imgs">${imgs.map((f, i) => {
+              const rawUrl = `/api/files/submissions/${encodeURIComponent(f)}`;
+              const imgUrl = adminMode ? tokenUrlAdmin(rawUrl) : rawUrl;
+              return `
+                <div class="sub-img-wrap">
+                  ${imgs.length > 1 ? `<span class="sub-img-idx">${i + 1}/${imgs.length}</span>` : ''}
+                  <img class="img" src="${imgUrl}" alt="提交图片 ${i + 1}" title="点击放大/还原">
+                  <a class="sv-img-open" href="${imgUrl}" target="_blank" rel="noopener">原图</a>
+                </div>`;
+            }).join('')}</div>`
+          : '';
+        return `
+          <div class="sub-card sv-card">
+            <div class="head">
+              <span class="sv-seq">${esc(tag)}</span>
+              <b>${esc(s.username || `选手#${s.user_id}`)}</b>
+              <span>${esc(s.letter)}. ${esc(s.title) || ''}（${typeName[s.type] || esc(s.type)}）</span>
+              <span>${verdictChip(s.verdict)}${s.judged_by === 'admin' ? '<span class="chip upcoming">管理员</span>' : ''}</span>
+              <span>${fmtDate(s.submit_time)}${rel ? `（${rel}）` : ''}</span>
+              ${imgs.length > 1 ? `<span>共 ${imgs.length} 张图</span>` : ''}
+            </div>
+            ${s.answer_text ? `<div class="sv-answer-text">作答内容：<b>${esc(s.answer_text)}</b></div>` : ''}
+            ${imgsHtml}
+            ${s.judge_reason ? `<div class="reason">判题评语：${esc(s.judge_reason)}</div>` : ''}
+          </div>`;
+      }).join('');
+
+      listEl.querySelectorAll('.img').forEach(img => {
+        img.addEventListener('click', () => {
+          const zoomed = img.dataset.zoomed === '1';
+          img.dataset.zoomed = zoomed ? '0' : '1';
+          img.style.maxWidth = zoomed ? '320px' : '100%';
+          img.style.maxHeight = zoomed ? '220px' : 'none';
+          img.style.cursor = zoomed ? 'zoom-in' : 'zoom-out';
+        });
+      });
+    } catch (err) {
+      if (seq !== reqSeq || !document.body.contains(mask)) return;
+      countEl.textContent = '加载失败';
+      listEl.innerHTML = `<div class="empty-tip">加载失败：${esc((err && err.message) || '请稍后重试')}</div>`;
+    }
+  };
+
+  userSel.addEventListener('change', () => { curUserId = userSel.value; loadList(); });
+  probSel.addEventListener('change', () => { curProbId = probSel.value; loadList(); });
+  verdictSel.addEventListener('change', () => { curVerdict = verdictSel.value; loadList(); });
+  mask.querySelector('#sv-refresh').addEventListener('click', loadList);
+  mask.querySelector('#sv-close').addEventListener('click', closeModal);
+  mask.querySelector('#sv-close-top').addEventListener('click', closeModal);
+
+  loadList();
 }

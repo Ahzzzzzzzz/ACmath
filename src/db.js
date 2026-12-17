@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS problems (
   type TEXT NOT NULL CHECK (type IN ('choice', 'blank', 'proof')),
   statement_image TEXT,
   answer_text TEXT,
+  answer_image TEXT,
   rubric TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   answer_text TEXT,
   answer_image TEXT,
+  answer_images TEXT,
   verdict TEXT NOT NULL DEFAULT 'pending',
   judge_reason TEXT,
   judge_meta TEXT,
@@ -73,6 +75,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_contest_username ON users(contest_id
 const userCols = db.prepare('PRAGMA table_info(users)').all().map(c => c.name);
 if (!userCols.includes('session_ver')) {
   db.exec('ALTER TABLE users ADD COLUMN session_ver INTEGER NOT NULL DEFAULT 0');
+}
+
+// 迁移：多图提交字段（JSON 数组，向后兼容旧单图 answer_image）
+const subCols = db.prepare('PRAGMA table_info(submissions)').all().map(c => c.name);
+if (!subCols.includes('answer_images')) {
+  db.exec('ALTER TABLE submissions ADD COLUMN answer_images TEXT');
+}
+
+// 迁移：题目标准答案图片字段（供填空题 / 大题上传标准答案或参考解答图）
+const probCols = db.prepare('PRAGMA table_info(problems)').all().map(c => c.name);
+if (!probCols.includes('answer_image')) {
+  db.exec('ALTER TABLE problems ADD COLUMN answer_image TEXT');
 }
 
 module.exports = db;

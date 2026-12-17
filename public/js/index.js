@@ -24,7 +24,7 @@
         ${statusChip(c.status)}
         <div class="name">${esc(c.name)}</div>
         <div class="time">${fmtDate(c.start_time)} ～ ${fmtDate(c.end_time)}</div>
-        ${c.status === 'ended' ? '<div class="card-hint">点击直接进入查看题目、终榜，选手可凭密码导出 PDF →</div>' : ''}
+        ${c.status === 'ended' ? '<div class="card-hint">点击直接进入查看题目、终榜与他人提交，选手可凭密码导出 PDF →</div>' : ''}
       </div>
     `).join('');
     listEl.querySelectorAll('.contest-card').forEach(card => {

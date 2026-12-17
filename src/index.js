@@ -32,10 +32,13 @@ app.use('/api', authRoutes);
 app.use('/api', contestantRoutes);
 app.use('/api/admin', adminRoutes);
 
-// 统一错误处理（含上传超限）
+// 统一错误处理（含上传超限与张数超限）
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
-    const msg = err.code === 'LIMIT_FILE_SIZE' ? '图片超过 20MB 限制' : `上传失败：${err.code}`;
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? '单张图片超过 20MB 限制'
+      : (err.code === 'LIMIT_UNEXPECTED_FILE' || err.code === 'LIMIT_FILE_COUNT')
+        ? `单次最多上传 ${config.maxSubmissionImages} 张图片`
+      : `上传失败：${err.code}`;
     return res.status(400).json({ error: msg });
   }
   console.error('[server]', err);

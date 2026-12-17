@@ -10,17 +10,22 @@ const { requireUser, requireAnyUser, loginRateLimit, loginFailed, loginSucceeded
 const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
 const { buildUserReportBuffer } = require('../pdf');
+const { normalizeSubmission, findSubmissionByImage } = require('../images');
 
 const router = express.Router();
 
-// 选手提交图片存储
+// 选手提交图片存储（支持单次多图上传）
 const submissionUpload = multer({
   storage: multer.diskStorage({
     destination: (req, file, cb) => cb(null, config.submissionDir),
-    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.jpg`)
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`)
   }),
-  limits: { fileSize: 20 * 1024 * 1024 }
+  limits: { fileSize: 20 * 1024 * 1024, files: config.maxSubmissionImages }
 });
+const submissionFilesMiddleware = submissionUpload.fields([
+  { name: 'image', maxCount: config.maxSubmissionImages },
+  { name: 'images', maxCount: config.maxSubmissionImages }
+]);
 
 // 当前比赛信息 + 我的信息 + 题目列表
 router.get('/contest', requireUser, (req, res) => {
@@ -34,7 +39,8 @@ router.get('/contest', requireUser, (req, res) => {
     contest: {
       id: contest.id, name: contest.name,
       start_time: contest.start_time, end_time: contest.end_time,
-      status, server_time: Date.now()
+      status, server_time: Date.now(),
+      max_images: config.maxSubmissionImages
     },
     me: { id: req.user.id, username: req.user.username },
     problems
@@ -56,7 +62,8 @@ router.get('/public/contests/:contestId', (req, res) => {
     contest: {
       id: contest.id, name: contest.name,
       start_time: contest.start_time, end_time: contest.end_time,
-      status, server_time: Date.now()
+      status, server_time: Date.now(),
+      max_images: config.maxSubmissionImages
     },
     me: null,
     public_view: true,
@@ -78,6 +85,45 @@ router.get('/public/contests/:contestId/scoreboard', (req, res) => {
   res.json(sb);
 });
 
+// 赛后公开：查看所有人的提交记录（支持按选手 / 题目 / 结果筛选，仅已结束比赛开放，无需登录）
+router.get('/public/contests/:contestId/submissions', (req, res) => {
+  const cid = parseInt(req.params.contestId, 10);
+  if (!cid) return res.status(400).json({ error: '比赛参数错误' });
+  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!contest) return res.status(404).json({ error: '比赛不存在' });
+  if (contestStatus(contest) !== 'ended') {
+    return res.status(403).json({ error: '比赛结束后才可公开查看他人提交' });
+  }
+  const userId = parseInt(req.query.user_id, 10) || null;
+  const problemId = parseInt(req.query.problem_id, 10) || null;
+  const verdict = String(req.query.verdict || '').trim();
+
+  let sql = `
+    SELECT s.id, s.contest_id, s.problem_id, s.user_id,
+           s.answer_text, s.answer_image, s.answer_images,
+           s.verdict, s.judge_reason, s.judged_by, s.submit_time, s.judged_time,
+           u.username, p.letter, p.title, p.type
+    FROM submissions s
+    JOIN users u ON u.id = s.user_id
+    JOIN problems p ON p.id = s.problem_id
+    WHERE s.contest_id = ?
+  `;
+  const args = [contest.id];
+  if (userId) { sql += ' AND s.user_id = ?'; args.push(userId); }
+  if (problemId) { sql += ' AND s.problem_id = ?'; args.push(problemId); }
+  if (verdict && ['AC', 'WA', 'pending', 'error'].includes(verdict)) {
+    sql += ' AND s.verdict = ?';
+    args.push(verdict);
+  }
+  // 单个选手的单题提交按时间正序（#1 → #2 → …）；全局/跨题列表按时间倒序
+  sql += (userId && problemId)
+    ? ' ORDER BY s.submit_time ASC, s.id ASC LIMIT 500'
+    : ' ORDER BY s.submit_time DESC, s.id DESC LIMIT 500';
+
+  const rows = db.prepare(sql).all(...args).map(normalizeSubmission);
+  res.json(rows);
+});
+
 // 排行榜（实时数据由 Socket.IO 推送，此接口用于首次加载）
 router.get('/scoreboard', requireUser, (req, res) => {
   const sb = computeScoreboard(req.user.contest_id);
@@ -90,13 +136,13 @@ router.get('/submissions/mine', requireUser, (req, res) => {
   const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
   const ended = !!(contest && contestStatus(contest) === 'ended');
   const cols = ended
-    ? 's.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.judge_reason, s.judged_by, s.submit_time, s.judged_time, p.letter, p.title, p.type'
-    : 's.id, s.problem_id, s.answer_text, s.answer_image, s.verdict, s.submit_time, s.judged_time, p.letter, p.title, p.type';
+    ? 's.id, s.problem_id, s.answer_text, s.answer_image, s.answer_images, s.verdict, s.judge_reason, s.judged_by, s.submit_time, s.judged_time, p.letter, p.title, p.type'
+    : 's.id, s.problem_id, s.answer_text, s.answer_image, s.answer_images, s.verdict, s.submit_time, s.judged_time, p.letter, p.title, p.type';
   const rows = db.prepare(`
     SELECT ${cols}
     FROM submissions s JOIN problems p ON p.id = s.problem_id
     WHERE s.user_id = ? ORDER BY s.submit_time DESC, s.id DESC
-  `).all(req.user.id);
+  `).all(req.user.id).map(normalizeSubmission);
   res.json(rows);
 });
 
@@ -145,32 +191,46 @@ router.post('/contests/:contestId/export-pdf', loginRateLimit, async (req, res) 
   }
 });
 
-// 提交：选择题提交文本；填空题与大题提交图片（multipart）
-router.post('/submissions', requireUser, submissionUpload.single('image'), (req, res) => {
-  const dropFile = () => { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); };
+// 提交：选择题提交文本；填空题与大题提交图片（multipart，支持单次多图）
+router.post('/submissions', requireUser, submissionFilesMiddleware, (req, res) => {
+  const uploadedFiles = [
+    ...((req.files && req.files.image) || []),
+    ...((req.files && req.files.images) || [])
+  ];
+  const dropFiles = () => {
+    for (const f of uploadedFiles) {
+      if (f && f.path) fs.rm(f.path, { force: true }, () => {});
+    }
+  };
   const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
-  if (!contest) { dropFile(); return res.status(404).json({ error: '比赛不存在' }); }
+  if (!contest) { dropFiles(); return res.status(404).json({ error: '比赛不存在' }); }
   const status = contestStatus(contest);
   if (status !== 'running') {
-    dropFile();
+    dropFiles();
     return res.status(403).json({ error: status === 'upcoming' ? '比赛尚未开始' : '比赛已结束，无法提交' });
   }
   if (!req.user.username) {
-    dropFile();
+    dropFiles();
     return res.status(403).json({ error: '请先设置用户名后再提交' });
   }
   const pid = parseInt(req.body && req.body.problem_id, 10);
   const problem = db.prepare('SELECT * FROM problems WHERE id = ? AND contest_id = ?').get(pid, contest.id);
-  if (!problem) { dropFile(); return res.status(404).json({ error: '题目不存在' }); }
+  if (!problem) { dropFiles(); return res.status(404).json({ error: '题目不存在' }); }
 
-  let answerText = null, answerImage = null;
+  let answerText = null, answerImage = null, answerImagesJson = null;
   if (problem.type === 'proof' || problem.type === 'blank') {
-    if (!req.file) {
+    if (!uploadedFiles.length) {
       return res.status(400).json({ error: problem.type === 'blank' ? '填空题必须上传答案图片' : '大题必须上传解答图片' });
     }
-    answerImage = path.basename(req.file.path);
+    if (uploadedFiles.length > config.maxSubmissionImages) {
+      dropFiles();
+      return res.status(400).json({ error: `单次最多上传 ${config.maxSubmissionImages} 张图片` });
+    }
+    const savedNames = uploadedFiles.map(f => path.basename(f.path));
+    answerImage = savedNames[0];
+    answerImagesJson = JSON.stringify(savedNames);
   } else {
-    dropFile();
+    dropFiles();
     const text = String((req.body && req.body.answer_text) || '').trim();
     if (!text) return res.status(400).json({ error: '请填写答案' });
     if (text.length > 500) return res.status(400).json({ error: '答案过长（最多 500 字符）' });
@@ -179,10 +239,10 @@ router.post('/submissions', requireUser, submissionUpload.single('image'), (req,
 
   const now = Date.now();
   const info = db.prepare(`
-    INSERT INTO submissions (contest_id, problem_id, user_id, answer_text, answer_image, verdict, submit_time)
-    VALUES (?, ?, ?, ?, ?, 'pending', ?)
-  `).run(contest.id, problem.id, req.user.id, answerText, answerImage, now);
-  const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(info.lastInsertRowid);
+    INSERT INTO submissions (contest_id, problem_id, user_id, answer_text, answer_image, answer_images, verdict, submit_time)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(contest.id, problem.id, req.user.id, answerText, answerImage, answerImagesJson, now);
+  const sub = normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(info.lastInsertRowid));
 
   const io = req.app.get('io');
   io.to(`contest:${contest.id}`).emit('submitted', { id: sub.id, user_id: sub.user_id, problem_id: sub.problem_id });
@@ -193,15 +253,16 @@ router.post('/submissions', requireUser, submissionUpload.single('image'), (req,
   judgeSubmission(sub.id)
     .then(updated => {
       if (!updated) return;
+      const norm = normalizeSubmission(updated);
       io.to(`contest:${contest.id}`).emit('judged', {
-        id: updated.id, user_id: updated.user_id, problem_id: updated.problem_id, verdict: updated.verdict
+        id: norm.id, user_id: norm.user_id, problem_id: norm.problem_id, verdict: norm.verdict
       });
-      io.to('admin').emit('submission-updated', { ...updated, username: req.user.username || '' });
+      io.to('admin').emit('submission-updated', { ...norm, username: req.user.username || '' });
       broadcastScoreboard(contest.id, io);
     })
     .catch(err => console.error('[judge] 判题失败：', err && err.message));
 
-  res.json({ id: sub.id, status: 'pending' });
+  res.json({ id: sub.id, status: 'pending', image_count: sub.answer_images.length });
 });
 
 // 题面图片（赛前不可见；赛中需登录且属本场比赛；赛后公开可看；管理员随时可看）
@@ -224,12 +285,21 @@ router.get('/files/statements/:file', (req, res) => {
   });
 });
 
-// 提交图片（仅本人或管理员可见）
-router.get('/files/submissions/:file', requireAnyUser, (req, res) => {
-  const sub = db.prepare('SELECT * FROM submissions WHERE answer_image = ?').get(req.params.file);
-  if (!sub) return res.status(404).send('not found');
-  if (req.auth.role === 'user' && sub.user_id !== req.user.id) return res.status(403).send('forbidden');
-  res.sendFile(path.join(config.submissionDir, req.params.file));
+// 提交图片（赛前/赛中仅本人或管理员可见；比赛结束后公开可看；同时支持单图与多图提交中的任意一张）
+router.get('/files/submissions/:file', (req, res) => {
+  const filename = req.params.file;
+  const sub = findSubmissionByImage(db, filename);
+  if (sub) {
+    const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(sub.contest_id);
+    if (contest && contestStatus(contest) === 'ended') {
+      return res.sendFile(path.join(config.submissionDir, filename));
+    }
+  }
+  requireAnyUser(req, res, () => {
+    if (!sub) return res.status(404).send('not found');
+    if (req.auth.role === 'user' && sub.user_id !== req.user.id) return res.status(403).send('forbidden');
+    res.sendFile(path.join(config.submissionDir, filename));
+  });
 });
 
 module.exports = router;

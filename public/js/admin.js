@@ -159,26 +159,13 @@ function enterDashboard() {
   connectSocket();
   loadTunnel();
   // 恢复上次的标签页（次管理员不可恢复到次管理员管理页）
-  const saved = localStorage.getItem('acmath_admin_tab');
+  const saved = storageGet('acmath_admin_tab');
   const allowed = availableTabs();
   activateTab(allowed.includes(saved) ? saved : 'contests');
   renderAll();
 }
 
 /* ================= cpolar 公网地址 ================= */
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-  }
-}
-
 async function loadTunnel(manual) {
   const statusEl = document.getElementById('t-status');
   const urlEl = document.getElementById('t-url');
@@ -219,8 +206,8 @@ async function loadTunnel(manual) {
 
 document.getElementById('t-copy').addEventListener('click', async () => {
   if (!A.publicUrl) return;
-  await copyText(A.publicUrl);
-  toast('已复制公网地址');
+  const ok = await copyText(A.publicUrl);
+  toast(ok ? '已复制公网地址' : '复制失败，请手动长按地址复制', ok);
 });
 document.getElementById('t-refresh').addEventListener('click', () => loadTunnel(true));
 
@@ -234,7 +221,7 @@ async function loadContests(silent) {
   A.contests = await API.aget('/api/admin/contests');
   const sel = document.getElementById('contest-select');
   // 优先恢复上次选中的比赛
-  const prev = sel.value || localStorage.getItem('acmath_admin_contest');
+  const prev = sel.value || storageGet('acmath_admin_contest');
   sel.innerHTML = A.contests.map(c =>
     `<option value="${c.id}">#${c.id} ${esc(c.name)}（${c.status === 'upcoming' ? '未开始' : c.status === 'running' ? '进行中' : '已结束'}）</option>`
   ).join('');
@@ -251,7 +238,7 @@ function activateTab(tab) {
   const allowed = availableTabs();
   const target = allowed.includes(tab) ? tab : 'contests';
   A.tab = target;
-  localStorage.setItem('acmath_admin_tab', target);
+  storageSet('acmath_admin_tab', target);
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === target));
   document.querySelectorAll('main section[id^="tab-"]').forEach(sec => {
     sec.classList.toggle('hidden', sec.id !== 'tab-' + target);
@@ -307,7 +294,7 @@ async function renderContests() {
       <td>${fmtDate(c.end_time)}</td>
       <td>
         <button class="btn ghost sm" data-edit="${c.id}">编辑</button>
-        <button class="btn red sm" data-del="${c.id}">删除</button>
+        ${A.isPrimary ? `<button class="btn red sm" data-del="${c.id}">删除</button>` : ''}
       </td>
     </tr>`).join('');
   body.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => openEditContest(parseInt(b.dataset.edit, 10))));
@@ -336,10 +323,16 @@ function openEditContest(id) {
   mask.querySelector('#cancel').addEventListener('click', closeModal);
   mask.querySelector('#save').addEventListener('click', async () => {
     try {
+      const startMs = new Date(mask.querySelector('#e-start').value).getTime();
+      const endMs = new Date(mask.querySelector('#e-end').value).getTime();
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+        toast('请选择有效的起止时间', false);
+        return;
+      }
       const body = {
         name: mask.querySelector('#e-name').value,
-        start_time: new Date(mask.querySelector('#e-start').value).getTime(),
-        end_time: new Date(mask.querySelector('#e-end').value).getTime()
+        start_time: startMs,
+        end_time: endMs
       };
       await API.aput('/api/admin/contests/' + id, body);
       toast('已保存');
@@ -534,7 +527,10 @@ function openEditProblem(id) {
         form.append('rubric', mask.querySelector('#ep-rubric').value);
         if (clearAnsImg) form.append('clear_answer_image', '1');
         if (hasStmt) {
-          const dataUrl = await fileToJpeg(stmtInput.files[0]);
+          const sf = stmtInput.files[0];
+          if (sf.type && !sf.type.startsWith('image/')) { toast('题面请选择图片文件', false); return; }
+          if (sf.size > 20 * 1024 * 1024) { toast('题面图片超过 20MB', false); return; }
+          const dataUrl = await fileToJpeg(sf);
           form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
         }
         if (hasAnsImg) {
@@ -579,7 +575,10 @@ document.getElementById('p-create').addEventListener('click', async () => {
       form.append('answer_text', document.getElementById('p-answer').value);
       form.append('rubric', document.getElementById('p-rubric').value);
       if (hasStmt) {
-        const dataUrl = await fileToJpeg(stmtInput.files[0]);
+        const sf = stmtInput.files[0];
+        if (sf.type && !sf.type.startsWith('image/')) { toast('题面请选择图片文件', false); return; }
+        if (sf.size > 20 * 1024 * 1024) { toast('题面图片超过 20MB', false); return; }
+        const dataUrl = await fileToJpeg(sf);
         form.append('statement_image', dataUrlToBlob(dataUrl), 'statement.jpg');
       }
       if (hasAnsImg) {
@@ -666,27 +665,13 @@ document.getElementById('g-go').addEventListener('click', async () => {
 });
 
 document.getElementById('g-copy').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(A.genList.join('\n'));
-    toast('已复制到剪贴板');
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = A.genList.join('\n');
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-    toast('已复制到剪贴板');
-  }
+  const ok = await copyText(A.genList.join('\n'));
+  toast(ok ? '已复制到剪贴板' : '复制失败，请长按上方密码手动复制', ok);
 });
 
 document.getElementById('g-download').addEventListener('click', () => {
   const blob = new Blob([A.genList.join('\r\n')], { type: 'text/plain;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = '选手密码.txt';
-  a.click();
-  URL.revokeObjectURL(a.href);
+  downloadBlob(blob, '选手密码.txt');
 });
 
 /* ================= 实时榜单 ================= */
@@ -714,12 +699,21 @@ function renderAdminBoardView() {
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const cStatus = (sb.contest && sb.contest.status) || 'running';
+  const contestId = (sb.contest && sb.contest.id) || currentContestId();
   const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
     : cStatus === 'upcoming' ? '未开始'
     : '已结束 · 终榜';
   const totalAc = sb.problems.reduce((s, p) => s + (p.acCount || 0), 0);
   const totalSub = sb.problems.reduce((s, p) => s + (p.subCount || 0), 0);
   const userCount = sb.rows.length;
+
+  const prevInput = el.querySelector('#ab-follow-input');
+  const preserveInput = prevInput && document.activeElement === prevInput
+    ? { val: prevInput.value, start: prevInput.selectionStart, end: prevInput.selectionEnd }
+    : (prevInput && prevInput.value ? { val: prevInput.value, focused: false } : null);
+
+  const { followed, ordered, followedSet } = BoardFollow.orderRows(contestId, sb.rows);
+  const followedCount = followed.length;
 
   const toolbar = `
     <div class="board-head">
@@ -733,9 +727,22 @@ function renderAdminBoardView() {
         <span class="leg"><i class="sw fb">★</i>一血</span>
         <span class="leg"><i class="sw ac">+</i>通过</span>
         <span class="leg"><i class="sw wa">-</i>未通过</span>
-        <span class="leg"><i class="sw pend">…</i>判题中</span>
+        <span class="leg"><i class="sw pend">…</i>Pending...</span>
         <button class="btn ghost sm" id="ab-refresh">刷新</button>
       </div>
+    </div>
+    <div class="board-follow-bar">
+      <div class="follow-input-group">
+        <input type="text" id="ab-follow-input" placeholder="输入用户名关注选手（点击星标也可快速关注）" autocomplete="off">
+        <button type="button" class="btn sm" id="ab-follow-add">关注</button>
+      </div>
+      ${followedCount > 0 ? `
+        <div class="follow-tags">
+          <span class="follow-tags-label">已置顶关注 ${followedCount} 人：</span>
+          ${followed.map(r => `<span class="follow-tag"><i>★</i>${esc(r.username)}<button type="button" class="follow-tag-rm" data-unfollow="${esc(r.username)}" title="取消关注">×</button></span>`).join('')}
+          <button type="button" class="follow-clear-btn" id="ab-follow-clear">清空</button>
+        </div>
+      ` : ''}
     </div>`;
 
   const probHeaders = sb.problems.map(p => {
@@ -762,7 +769,7 @@ function renderAdminBoardView() {
       </tr>
     </thead>`;
 
-  const rows = sb.rows.map(r => {
+  const rows = ordered.map((r, rowIdx) => {
     const cells = sb.problems.map(p => {
       const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0, attempts: 0 };
       const hasSub = Boolean(d.solved || d.wrongs > 0 || d.pending > 0 || d.attempts > 0);
@@ -778,7 +785,7 @@ function renderAdminBoardView() {
         const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}${clickTip}`;
         inner = `<span class="${cls}"${clickableAttr} title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
       } else if (d.pending > 0) {
-        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
+        const tip = `Pending...${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
         inner = d.wrongs > 0
           ? `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
           : `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">…</span></span>`;
@@ -791,14 +798,17 @@ function renderAdminBoardView() {
       return `<td class="cell">${inner}</td>`;
     }).join('');
 
+    const isFollowed = followedSet.has(String(r.username || '').trim().toLowerCase());
+    const isFollowedLast = isFollowed && rowIdx === followedCount - 1 && followedCount < ordered.length;
+    const trCls = [isFollowed ? 'followed-row' : '', isFollowedLast ? 'followed-last' : ''].filter(Boolean).join(' ');
     const rankHtml = r.solved > 0 && r.rank <= 3
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
     const userClickable = r.totalSubs == null || r.totalSubs > 0;
     return `
-      <tr>
+      <tr class="${trCls}">
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span></span></td>
+        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span></span></td>
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -823,6 +833,63 @@ function renderAdminBoardView() {
   el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
   const refreshBtn = el.querySelector('#ab-refresh');
   if (refreshBtn) refreshBtn.addEventListener('click', renderBoard);
+
+  const followInput = el.querySelector('#ab-follow-input');
+  const followAddBtn = el.querySelector('#ab-follow-add');
+  if (followInput && preserveInput) {
+    followInput.value = preserveInput.val;
+    if (preserveInput.focused !== false) {
+      followInput.focus();
+      try { followInput.setSelectionRange(preserveInput.start, preserveInput.end); } catch { /* 忽略 */ }
+    }
+  }
+  const doFollowByInput = () => {
+    if (!followInput) return;
+    const res = BoardFollow.resolveTarget(sb.rows, followInput.value);
+    if (res.error) { toast(res.error, false); followInput.focus(); return; }
+    if (!BoardFollow.add(contestId, res.username)) {
+      toast(`已关注过「${res.username}」`);
+      followInput.value = '';
+      return;
+    }
+    followInput.value = '';
+    toast(`已关注「${res.username}」并高亮置顶`);
+    renderAdminBoardView();
+  };
+  if (followAddBtn) followAddBtn.addEventListener('click', doFollowByInput);
+  if (followInput) {
+    followInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doFollowByInput(); } });
+    BoardFollow.bindAutocomplete(followInput, sb.rows, contestId, pickedName => {
+      followInput.value = pickedName;
+      doFollowByInput();
+    });
+  }
+  const followClearBtn = el.querySelector('#ab-follow-clear');
+  if (followClearBtn) {
+    followClearBtn.addEventListener('click', () => {
+      BoardFollow.clear(contestId);
+      toast('已清空关注列表');
+      renderAdminBoardView();
+    });
+  }
+  el.querySelectorAll('[data-unfollow]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const name = btn.dataset.unfollow;
+      BoardFollow.remove(contestId, name);
+      toast(`已取消关注「${name}」`);
+      renderAdminBoardView();
+    });
+  });
+  el.querySelectorAll('.follow-star').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const name = btn.dataset.followName;
+      const nowFollowed = BoardFollow.toggle(contestId, name);
+      toast(nowFollowed ? `已关注「${name}」并高亮置顶` : `已取消关注「${name}」`);
+      renderAdminBoardView();
+    });
+  });
+
   el.querySelectorAll('th.prob-h.clickable').forEach(th => {
     th.addEventListener('click', async () => {
       const pid = th.dataset.pid;
@@ -897,8 +964,8 @@ function submissionCard(s) {
       ${imgsHtml}
       ${s.judge_reason ? `<div class="reason">判题理由：${esc(s.judge_reason)}</div>` : ''}
       <div class="ops">
-        <button class="btn green sm" data-act="AC">判为 AC</button>
-        <button class="btn red sm" data-act="WA">判为 WA</button>
+        <button class="btn green sm" data-act="AC">判为 Accept</button>
+        <button class="btn red sm" data-act="WA">判为 Wrong Answer</button>
         <button class="btn gray sm" data-act="rejudge">重新 AI 判题</button>
         <button class="btn ghost sm" data-act="del">删除此提交</button>
       </div>
@@ -946,7 +1013,7 @@ function bindSubCards(root) {
 async function actJudge(id, verdict) {
   try {
     await API.apost(`/api/admin/submissions/${id}/judge`, { verdict, reason: '管理员手动判定' });
-    toast(`已判为 ${verdict}`);
+    toast(`已判为 ${verdictLabel(verdict)}`);
   } catch (err) { handleErr(err); }
 }
 
@@ -993,10 +1060,36 @@ async function renderExport() {
   } catch (err) { handleErr(err); }
 }
 
-document.getElementById('x-download').addEventListener('click', () => {
+document.getElementById('x-download').addEventListener('click', async () => {
   const uid = document.getElementById('x-user').value;
   if (!uid) { toast('请先选择选手', false); return; }
-  window.open(`/api/admin/export/${uid}/report.pdf?token=${encodeURIComponent(API.adminToken() || '')}`, '_blank');
+  const btn = document.getElementById('x-download');
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在导出…';
+  try {
+    const res = await fetch(`/api/admin/export/${encodeURIComponent(uid)}/report.pdf`, {
+      headers: { Authorization: 'Bearer ' + (API.adminToken() || '') }
+    });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch { /* 非 JSON */ }
+      const err = new Error((data && data.error) || `导出失败（${res.status}）`);
+      err.status = res.status;
+      throw err;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    const fname = m ? decodeURIComponent(m[1]) : `提交报告-${uid}.pdf`;
+    downloadBlob(blob, fname);
+    toast('PDF 报告已开始下载');
+  } catch (err) {
+    handleErr(err, '导出 PDF 失败');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
 });
 
 document.getElementById('x-download-all').addEventListener('click', async () => {
@@ -1021,11 +1114,7 @@ document.getElementById('x-download-all').addEventListener('click', async () => 
     const cd = res.headers.get('Content-Disposition') || '';
     const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
     const fname = m ? decodeURIComponent(m[1]) : `比赛${cid}-全部提交报告.zip`;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fname;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    downloadBlob(blob, fname);
     toast('批量导出成功');
   } catch (err) {
     handleErr(err, '批量导出失败');
@@ -1062,8 +1151,8 @@ async function renderSubAdmins() {
   body.querySelectorAll('[data-sa-copy]').forEach(b => b.addEventListener('click', async () => {
     const row = A.subAdmins.find(x => String(x.id) === b.dataset.saCopy);
     if (!row) return;
-    await copyText(row.password);
-    toast('已复制次管理员密码');
+    const ok = await copyText(row.password);
+    toast(ok ? '已复制次管理员密码' : '复制失败，请手动长按密码复制', ok);
   }));
   body.querySelectorAll('[data-sa-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除该次管理员密码后，使用此密码登录的次管理员将立即失效并退出登录，确定删除？')) return;
@@ -1097,8 +1186,8 @@ document.getElementById('sa-go').addEventListener('click', async () => {
 
 document.getElementById('sa-copy').addEventListener('click', async () => {
   if (!A.subAdminGenList.length) return;
-  await copyText(A.subAdminGenList.map(x => x.password).join('\n'));
-  toast('已复制本次生成的次管理员密码');
+  const ok = await copyText(A.subAdminGenList.map(x => x.password).join('\n'));
+  toast(ok ? '已复制本次生成的次管理员密码' : '复制失败，请长按手动复制', ok);
 });
 
 document.getElementById('sa-copy-guide').addEventListener('click', async () => {
@@ -1108,19 +1197,37 @@ document.getElementById('sa-copy-guide').addEventListener('click', async () => {
     `ACmath 次管理员后台：${baseUrl}/admin.html`,
     ...A.subAdminGenList.map(x => x.label ? `次管理员密码（${x.label}）：${x.password}` : `次管理员密码：${x.password}`)
   ];
-  await copyText(lines.join('\n'));
-  toast('已复制次管理员登录指引');
+  const ok = await copyText(lines.join('\n'));
+  toast(ok ? '已复制次管理员登录指引' : '复制失败，请长按手动复制', ok);
 });
 
 document.getElementById('sa-refresh').addEventListener('click', () => {
   if (A.isPrimary) renderSubAdmins();
 });
 
-/* ================= 实时更新 ================= */
+/* ================= 实时更新与移动端切后台恢复同步 ================= */
+let adminVisBound = false;
 function connectSocket() {
   if (A.socket) return;
   const socket = io({ auth: { token: API.adminToken() } });
   A.socket = socket;
+  let hasConnectedOnce = false;
+  socket.on('connect', () => {
+    if (hasConnectedOnce && API.adminToken()) renderTab();
+    hasConnectedOnce = true;
+  });
+  if (!adminVisBound) {
+    adminVisBound = true;
+    let lastHiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible' && API.adminToken() && lastHiddenAt && Date.now() - lastHiddenAt > 5000) {
+        lastHiddenAt = 0;
+        renderTab();
+      }
+    });
+  }
   socket.on('admin-revoked', data => {
     API.clearAdminToken();
     toast((data && data.reason) || '次管理员密码已被删除，已退出登录', false);
@@ -1153,7 +1260,7 @@ function connectSocket() {
 
 /* 切换比赛时联动刷新，并记住选择（刷新后恢复） */
 document.getElementById('contest-select').addEventListener('change', async () => {
-  localStorage.setItem('acmath_admin_contest', document.getElementById('contest-select').value);
+  storageSet('acmath_admin_contest', document.getElementById('contest-select').value);
   await renderTab();
   refreshJudgeProblems();
 });

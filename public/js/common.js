@@ -1,7 +1,107 @@
 'use strict';
 
 // 前端版本号（页面底部展示，便于确认加载的是否为新版）
-const AC_VERSION = '0.6.3';
+const AC_VERSION = '0.6.4';
+
+/* ---------- 触屏能力检测（兼容 iPad + 键盘 / 二合一平板 / 手机 / 桌面） ---------- */
+(function detectTouchCapability() {
+  const apply = () => {
+    const hasTouch = (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)
+      || ('ontouchstart' in window)
+      || (typeof window.matchMedia === 'function' && window.matchMedia('(any-pointer: coarse)').matches);
+    if (document.documentElement) {
+      document.documentElement.classList.toggle('has-touch', Boolean(hasTouch));
+    }
+  };
+  apply();
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('touchstart', () => {
+      if (document.documentElement) document.documentElement.classList.add('has-touch');
+    }, { once: true, passive: true });
+  }
+})();
+
+/* ---------- 安全本地存储（兼容 Safari 无痕模式与受限内置浏览器） ---------- */
+const _memStore = new Map();
+function storageGet(key) {
+  try {
+    const v = localStorage.getItem(key);
+    if (v !== null) return v;
+  } catch { /* 回退内存存储 */ }
+  return _memStore.has(key) ? _memStore.get(key) : null;
+}
+function storageSet(key, val) {
+  const s = String(val);
+  _memStore.set(key, s);
+  try { localStorage.setItem(key, s); } catch { /* 忽略无痕模式或配额异常 */ }
+}
+function storageRemove(key) {
+  _memStore.delete(key);
+  try { localStorage.removeItem(key); } catch { /* 忽略存储异常 */ }
+}
+
+/* ---------- 跨端文件构造 / 剪贴板复制 / Blob 下载（兼容 iOS Safari / Android / 桌面） ---------- */
+function makeImageFile(blob, name, type) {
+  const mime = type || (blob && blob.type) || 'image/jpeg';
+  const fname = name || 'image.jpg';
+  try {
+    return new File([blob], fname, { type: mime });
+  } catch {
+    try {
+      const out = blob instanceof Blob ? blob.slice(0, blob.size, mime) : new Blob([blob], { type: mime });
+      out.name = fname;
+      return out;
+    } catch {
+      return blob;
+    }
+  }
+}
+
+async function copyText(text) {
+  const str = String(text ?? '');
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch { /* 非 HTTPS 局域网或权限受限时回退 */ }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    ta.style.fontSize = '16px';
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    try { ta.setSelectionRange(0, str.length); } catch { /* 忽略 */ }
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.style.display = 'none';
+  if ('download' in HTMLAnchorElement.prototype) {
+    a.download = filename || 'download';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } else {
+    window.open(url, '_blank', 'noopener');
+  }
+  // iOS Safari 弹出下载确认框需等待用户点击，60 秒后再释放 Blob URL
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* 忽略 */ } }, 60000);
+}
 
 /* ---------- 通用请求封装 ----------
  * 选手令牌与管理令牌分开存储，互不覆盖：
@@ -10,12 +110,12 @@ const AC_VERSION = '0.6.3';
  * 401 时抛出的错误带 status 属性，页面据此自动跳回登录。
  */
 const API = {
-  token() { return localStorage.getItem('acmath_token'); },
-  setToken(t) { localStorage.setItem('acmath_token', t); },
-  clearToken() { localStorage.removeItem('acmath_token'); },
-  adminToken() { return localStorage.getItem('acmath_admin_token'); },
-  setAdminToken(t) { localStorage.setItem('acmath_admin_token', t); },
-  clearAdminToken() { localStorage.removeItem('acmath_admin_token'); },
+  token() { return storageGet('acmath_token'); },
+  setToken(t) { storageSet('acmath_token', t); },
+  clearToken() { storageRemove('acmath_token'); },
+  adminToken() { return storageGet('acmath_admin_token'); },
+  setAdminToken(t) { storageSet('acmath_admin_token', t); },
+  clearAdminToken() { storageRemove('acmath_admin_token'); },
 
   async req(method, url, body, isForm, admin) {
     const headers = {};
@@ -30,6 +130,7 @@ const API = {
     if (!res.ok) {
       const err = new Error((data && data.error) || `请求失败（${res.status}）`);
       err.status = res.status;
+      err.data = data;
       throw err;
     }
     return data;
@@ -88,9 +189,12 @@ function statusChip(status) {
   const map = { upcoming: '未开始', running: '进行中', ended: '已结束' };
   return `<span class="chip ${esc(status)}">${map[status] || esc(status)}</span>`;
 }
+function verdictLabel(v) {
+  const map = { AC: 'Accept', WA: 'Wrong Answer', pending: 'Pending...', error: '判题异常' };
+  return map[v] || String(v ?? '');
+}
 function verdictChip(v) {
-  const map = { AC: 'AC', WA: 'WA', pending: '判题中', error: '判题异常' };
-  return `<span class="chip ${esc(v)}">${map[v] || esc(v)}</span>`;
+  return `<span class="chip ${esc(v)}">${esc(verdictLabel(v))}</span>`;
 }
 
 /* ---------- 图片压缩（统一转 JPEG，控制体积） ---------- */
@@ -116,6 +220,8 @@ function fileToJpeg(file, maxDim = 1600, quality = 0.85) {
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
           const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          canvas.width = 0;
+          canvas.height = 0;
           cleanup();
           resolve(dataUrl);
         } catch {
@@ -208,6 +314,67 @@ function tokenUrl(url) {
 function tokenUrlAdmin(url) {
   const t = API.adminToken();
   return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t || '');
+}
+
+/* ---------- 独立全屏图片放大查看器（手机 / 平板 / 电脑均可清晰放大题面与提交图） ---------- */
+function closeImageLightbox() {
+  document.querySelectorAll('.lightbox-mask').forEach(m => {
+    if (typeof m._closeLightbox === 'function') {
+      const fn = m._closeLightbox;
+      m._closeLightbox = null;
+      try { fn(); } catch { /* 忽略 */ }
+    } else {
+      m.remove();
+    }
+  });
+}
+
+function openImageLightbox(url, title) {
+  if (!url) return;
+  closeImageLightbox();
+  const mask = document.createElement('div');
+  mask.className = 'lightbox-mask';
+  mask.innerHTML = `
+    <div class="lightbox-bar">
+      <span class="lightbox-title">${esc(title || '图片预览')}</span>
+      <span class="lightbox-ops">
+        <button type="button" class="btn ghost sm lightbox-btn" id="lb-zoom">放大 180%</button>
+        <a class="btn ghost sm lightbox-btn" href="${esc(url)}" target="_blank" rel="noopener">原图</a>
+        <button type="button" class="btn sm" id="lb-close">关闭</button>
+      </span>
+    </div>
+    <div class="lightbox-stage" id="lb-stage">
+      <img class="lightbox-img" id="lb-img" src="${esc(url)}" alt="${esc(title || '图片预览')}">
+    </div>
+  `;
+  document.body.appendChild(mask);
+
+  const img = mask.querySelector('#lb-img');
+  const zoomBtn = mask.querySelector('#lb-zoom');
+  const stage = mask.querySelector('#lb-stage');
+  let zoomed = false;
+
+  const toggleZoom = () => {
+    zoomed = !zoomed;
+    img.classList.toggle('zoomed', zoomed);
+    if (zoomBtn) zoomBtn.textContent = zoomed ? '适应屏幕' : '放大 180%';
+  };
+
+  const onKeyDown = e => {
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+  };
+  const close = () => {
+    window.removeEventListener('keydown', onKeyDown);
+    mask._closeLightbox = null;
+    mask.remove();
+  };
+  mask._closeLightbox = close;
+
+  window.addEventListener('keydown', onKeyDown);
+  if (zoomBtn) zoomBtn.addEventListener('click', toggleZoom);
+  if (img) img.addEventListener('click', e => { e.stopPropagation(); toggleZoom(); });
+  mask.querySelector('#lb-close').addEventListener('click', close);
+  if (stage) stage.addEventListener('click', e => { if (e.target === stage) close(); });
 }
 
 /* ---------- 独立图片裁剪弹窗（支持鼠标 / 触屏 / 手写笔框选、微调、90° 旋转与还原原图） ---------- */
@@ -309,8 +476,8 @@ function openImageCropper(file, opts) {
 
     const fitCanvasDisplay = () => {
       if (!workW || !workH) return;
-      const availW = Math.max(180, stage.clientWidth - 44);
-      const availH = Math.max(180, Math.min(window.innerHeight * 0.52, 500));
+      const availW = Math.max(160, stage.clientWidth - 44);
+      const availH = Math.max(140, Math.min(window.innerHeight * 0.48, 500));
       const scale = Math.min(availW / workW, availH / workH, 1);
       const dispW = Math.max(1, Math.round(workW * scale));
       const dispH = Math.max(1, Math.round(workH * scale));
@@ -350,44 +517,58 @@ function openImageCropper(file, opts) {
       applyBtn.disabled = true;
       wrap.classList.add('hidden');
       loadingEl.classList.remove('hidden');
-      const objUrl = URL.createObjectURL(targetFile);
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(objUrl);
-        if (settled) return;
-        sourceImg = img;
-        currentSourceFile = targetFile;
-        rotation = 0;
-        loadingEl.classList.add('hidden');
-        wrap.classList.remove('hidden');
-        renderWorkCanvas(resetBoxMode);
-        applyBtn.disabled = false;
+      const loadFromUrl = (srcUrl, shouldRevoke) => {
+        const img = new Image();
+        img.onload = () => {
+          if (shouldRevoke) URL.revokeObjectURL(srcUrl);
+          if (settled) return;
+          sourceImg = img;
+          currentSourceFile = targetFile;
+          rotation = 0;
+          loadingEl.classList.add('hidden');
+          wrap.classList.remove('hidden');
+          renderWorkCanvas(resetBoxMode);
+          applyBtn.disabled = false;
+        };
+        img.onerror = () => {
+          if (shouldRevoke) URL.revokeObjectURL(srcUrl);
+          if (settled) return;
+          toast('无法加载该图片进行裁剪', false);
+          finish(null);
+        };
+        img.src = srcUrl;
       };
-      img.onerror = () => {
-        URL.revokeObjectURL(objUrl);
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          loadFromUrl(URL.createObjectURL(targetFile), true);
+          return;
+        } catch { /* 回退 FileReader */ }
+      }
+      const reader = new FileReader();
+      reader.onerror = () => {
         if (settled) return;
         toast('无法加载该图片进行裁剪', false);
         finish(null);
       };
-      img.src = objUrl;
+      reader.onload = () => loadFromUrl(reader.result, false);
+      reader.readAsDataURL(targetFile);
     };
 
-    const onPointerMove = e => {
-      if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
-      e.preventDefault();
+    const moveDragAt = (clientX, clientY) => {
+      if (!activeDrag) return;
       const { mode, rect, startX, startY, startBox, anchorX, anchorY } = activeDrag;
       const minW = Math.min(0.5, Math.max(24 / rect.width, 16 / workW, 0.04));
       const minH = Math.min(0.5, Math.max(24 / rect.height, 16 / workH, 0.04));
-      const dx = (e.clientX - startX) / rect.width;
-      const dy = (e.clientY - startY) / rect.height;
+      const dx = (clientX - startX) / rect.width;
+      const dy = (clientY - startY) / rect.height;
 
       if (mode === 'move') {
         box.x = clamp(startBox.x + dx, 0, 1 - startBox.w);
         box.y = clamp(startBox.y + dy, 0, 1 - startBox.h);
       } else if (mode === 'new') {
-        if (Math.hypot(e.clientX - startX, e.clientY - startY) < 6) return;
-        const curX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-        const curY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+        if (Math.hypot(clientX - startX, clientY - startY) < 6) return;
+        const curX = clamp((clientX - rect.left) / rect.width, 0, 1);
+        const curY = clamp((clientY - rect.top) / rect.height, 0, 1);
         let nx = Math.min(anchorX, curX);
         let ny = Math.min(anchorY, curY);
         let nw = Math.max(minW, Math.abs(curX - anchorX));
@@ -418,30 +599,69 @@ function openImageCropper(file, opts) {
       updateBoxUi();
     };
 
+    const startDragAt = (id, targetEl, clientX, clientY) => {
+      if (activeDrag) return;
+      const rect = wrap.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const target = targetEl && targetEl.closest ? targetEl.closest('[data-mode]') : null;
+      const mode = target ? target.dataset.mode : 'new';
+      activeDrag = {
+        pointerId: id,
+        mode,
+        rect,
+        startX: clientX,
+        startY: clientY,
+        startBox: { ...box },
+        anchorX: clamp((clientX - rect.left) / rect.width, 0, 1),
+        anchorY: clamp((clientY - rect.top) / rect.height, 0, 1)
+      };
+    };
+
+    const onPointerMove = e => {
+      if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
+      e.preventDefault();
+      moveDragAt(e.clientX, e.clientY);
+    };
+
     const endDrag = e => {
       if (!activeDrag || (e && e.pointerId !== activeDrag.pointerId)) return;
       activeDrag = null;
     };
 
-    wrap.addEventListener('pointerdown', e => {
-      if (e.button !== undefined && e.button !== 0) return;
-      if (activeDrag) return;
-      const rect = wrap.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      e.preventDefault();
-      const target = e.target.closest('[data-mode]');
-      const mode = target ? target.dataset.mode : 'new';
-      activeDrag = {
-        pointerId: e.pointerId,
-        mode,
-        rect,
-        startX: e.clientX,
-        startY: e.clientY,
-        startBox: { ...box },
-        anchorX: clamp((e.clientX - rect.left) / rect.width, 0, 1),
-        anchorY: clamp((e.clientY - rect.top) / rect.height, 0, 1)
-      };
-    });
+    const supportsPointer = typeof window !== 'undefined' && 'PointerEvent' in window;
+    const onWrapTouchStart = e => {
+      if (!e.touches || !e.touches.length) return;
+      if (e.cancelable) e.preventDefault();
+      if (!supportsPointer) {
+        const t = e.touches[0];
+        startDragAt(t.identifier, e.target, t.clientX, t.clientY);
+      }
+    };
+    const onWinTouchMove = e => {
+      if (!activeDrag) return;
+      if (e.cancelable) e.preventDefault();
+      if (!supportsPointer && e.touches) {
+        const t = Array.from(e.touches).find(x => x.identifier === activeDrag.pointerId);
+        if (t) moveDragAt(t.clientX, t.clientY);
+      }
+    };
+    const onWinTouchEnd = e => {
+      if (!supportsPointer && activeDrag && e.changedTouches) {
+        const ended = Array.from(e.changedTouches).some(x => x.identifier === activeDrag.pointerId);
+        if (ended) activeDrag = null;
+      }
+    };
+
+    if (supportsPointer) {
+      wrap.addEventListener('pointerdown', e => {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (activeDrag) return;
+        e.preventDefault();
+        try { wrap.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+        startDragAt(e.pointerId, e.target, e.clientX, e.clientY);
+      });
+    }
+    wrap.addEventListener('touchstart', onWrapTouchStart, { passive: false });
 
     const onKeyDown = e => {
       if (e.key === 'Escape') {
@@ -451,9 +671,14 @@ function openImageCropper(file, opts) {
     };
     const onResize = () => fitCanvasDisplay();
 
-    window.addEventListener('pointermove', onPointerMove, { passive: false });
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    if (supportsPointer) {
+      window.addEventListener('pointermove', onPointerMove, { passive: false });
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+    }
+    window.addEventListener('touchmove', onWinTouchMove, { passive: false });
+    window.addEventListener('touchend', onWinTouchEnd);
+    window.addEventListener('touchcancel', onWinTouchEnd);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onResize);
 
@@ -461,11 +686,17 @@ function openImageCropper(file, opts) {
       if (settled) return;
       settled = true;
       activeDrag = null;
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', endDrag);
-      window.removeEventListener('pointercancel', endDrag);
+      if (supportsPointer) {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', endDrag);
+        window.removeEventListener('pointercancel', endDrag);
+      }
+      window.removeEventListener('touchmove', onWinTouchMove);
+      window.removeEventListener('touchend', onWinTouchEnd);
+      window.removeEventListener('touchcancel', onWinTouchEnd);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
+      try { canvas.width = 0; canvas.height = 0; } catch { /* 忽略 */ }
       mask._cancelCrop = null;
       mask.remove();
       resolve(result);
@@ -524,8 +755,10 @@ function openImageCropper(file, opts) {
             try { res(dataUrlToBlob(outCanvas.toDataURL('image/jpeg', 0.92))); } catch (err) { rej(err); }
           }
         });
+        outCanvas.width = 0;
+        outCanvas.height = 0;
         const baseName = ((currentSourceFile && currentSourceFile.name) || 'image').replace(/\.[^.]+$/, '');
-        const croppedFile = new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+        const croppedFile = makeImageFile(blob, `${baseName}.jpg`, 'image/jpeg');
         finish({ file: croppedFile, restored: false });
       } catch (err) {
         toast((err && err.message) || '裁剪失败，请重试', false);
@@ -702,8 +935,8 @@ function openDrawingBoard(opts) {
     };
 
     const fitPaperDisplay = () => {
-      const availW = Math.max(220, stage.clientWidth - 20);
-      const availH = Math.max(200, stage.clientHeight - 20);
+      const availW = Math.max(140, stage.clientWidth - 16);
+      const availH = Math.max(120, stage.clientHeight - 16);
       const scale = Math.min(availW / boardW, availH / boardH);
       const dispW = Math.max(1, Math.round(boardW * scale));
       const dispH = Math.max(1, Math.round(boardH * scale));
@@ -763,45 +996,43 @@ function openDrawingBoard(opts) {
       if (currentStroke) drawStroke(ctx, currentStroke, false);
     };
 
-    const pointFromEvent = e => {
+    const pointFromCoords = (clientX, clientY) => {
       const rect = canvas.getBoundingClientRect();
       return {
-        x: ((e.clientX - rect.left) / rect.width) * boardW,
-        y: ((e.clientY - rect.top) / rect.height) * boardH
+        x: ((clientX - rect.left) / Math.max(1, rect.width)) * boardW,
+        y: ((clientY - rect.top) / Math.max(1, rect.height)) * boardH
       };
     };
 
     const shouldIgnorePointer = e => {
+      if (e.pointerType === 'pen' && penOnlyBtn) {
+        penOnlyBtn.style.display = 'inline-block';
+      }
       if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return true;
       if (penOnly && e.pointerType === 'touch') return true;
       if (e.pointerType === 'touch') {
         if (e.isPrimary === false) return true;
-        if ((e.width && e.width > 45) || (e.height && e.height > 45)) return true;
+        // 仅过滤明显手掌大面积误触（>85px），避免拦截部分安卓机型正常指尖触控
+        if ((e.width && e.width > 85) || (e.height && e.height > 85)) return true;
       }
       return false;
     };
 
-    canvas.addEventListener('pointerdown', e => {
-      if (activePointerId !== null || shouldIgnorePointer(e)) return;
-      e.preventDefault();
-      activePointerId = e.pointerId;
-      try { canvas.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    const beginStrokeAt = (id, clientX, clientY) => {
+      activePointerId = id;
       clearedBackup = null;
       redoStack = [];
-      const pt = pointFromEvent(e);
+      const pt = pointFromCoords(clientX, clientY);
       currentStroke = { tool, color, width: tool === 'eraser' ? eraserWidth : penWidth, points: [pt] };
       drawStroke(ctx, currentStroke, false);
       updateToolbarState();
-    });
+    };
 
-    const onPointerMove = e => {
-      if (activePointerId === null || e.pointerId !== activePointerId || !currentStroke) return;
-      e.preventDefault();
-      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
-      const list = events && events.length ? events : [e];
+    const appendPoints = coordsList => {
+      if (!currentStroke) return;
       let added = false;
-      for (const ev of list) {
-        const pt = pointFromEvent(ev);
+      for (const c of coordsList) {
+        const pt = pointFromCoords(c.clientX, c.clientY);
         const prev = currentStroke.points[currentStroke.points.length - 1];
         if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 1.2) {
           currentStroke.points.push(pt);
@@ -811,8 +1042,8 @@ function openDrawingBoard(opts) {
       if (added) redrawAll();
     };
 
-    const endStroke = e => {
-      if (activePointerId === null || (e && e.pointerId !== activePointerId)) return;
+    const finishStrokeById = id => {
+      if (activePointerId === null || (id !== null && id !== activePointerId)) return;
       activePointerId = null;
       if (currentStroke) {
         strokes.push(currentStroke);
@@ -822,6 +1053,54 @@ function openDrawingBoard(opts) {
         updateToolbarState();
       }
     };
+
+    const supportsPointer = typeof window !== 'undefined' && 'PointerEvent' in window;
+    if (supportsPointer) {
+      canvas.addEventListener('pointerdown', e => {
+        if (activePointerId !== null || shouldIgnorePointer(e)) return;
+        e.preventDefault();
+        try { canvas.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+        beginStrokeAt(e.pointerId, e.clientX, e.clientY);
+      });
+    }
+
+    const onPointerMove = e => {
+      if (activePointerId === null || e.pointerId !== activePointerId || !currentStroke) return;
+      e.preventDefault();
+      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+      const list = events && events.length ? events : [e];
+      appendPoints(list);
+    };
+
+    const endStroke = e => {
+      finishStrokeById(e ? e.pointerId : null);
+    };
+
+    // 阻止 iOS Safari 触屏书写时的页面回弹滚动与长按放大镜；在无 PointerEvent 的老设备上自动回退触控绘制
+    const onCanvasTouchStart = e => {
+      if (e.cancelable) e.preventDefault();
+      if (!supportsPointer && activePointerId === null && e.touches && e.touches.length) {
+        const t = e.touches[0];
+        beginStrokeAt(t.identifier, t.clientX, t.clientY);
+      }
+    };
+    const onCanvasTouchMove = e => {
+      if (e.cancelable) e.preventDefault();
+      if (!supportsPointer && activePointerId !== null && e.touches) {
+        const t = Array.from(e.touches).find(x => x.identifier === activePointerId);
+        if (t) appendPoints([t]);
+      }
+    };
+    const onCanvasTouchEnd = e => {
+      if (!supportsPointer && activePointerId !== null && e.changedTouches) {
+        const ended = Array.from(e.changedTouches).find(x => x.identifier === activePointerId);
+        if (ended) finishStrokeById(ended.identifier);
+      }
+    };
+    canvas.addEventListener('touchstart', onCanvasTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onCanvasTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onCanvasTouchEnd);
+    canvas.addEventListener('touchcancel', onCanvasTouchEnd);
 
     const doUndo = () => {
       if (strokes.length > 0) {
@@ -879,9 +1158,11 @@ function openDrawingBoard(opts) {
       stageObserver.observe(stage);
     }
 
-    window.addEventListener('pointermove', onPointerMove, { passive: false });
-    window.addEventListener('pointerup', endStroke);
-    window.addEventListener('pointercancel', endStroke);
+    if (supportsPointer) {
+      window.addEventListener('pointermove', onPointerMove, { passive: false });
+      window.addEventListener('pointerup', endStroke);
+      window.addEventListener('pointercancel', endStroke);
+    }
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onResize);
 
@@ -889,11 +1170,14 @@ function openDrawingBoard(opts) {
       if (settled) return;
       settled = true;
       if (stageObserver) { stageObserver.disconnect(); stageObserver = null; }
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', endStroke);
-      window.removeEventListener('pointercancel', endStroke);
+      if (supportsPointer) {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', endStroke);
+        window.removeEventListener('pointercancel', endStroke);
+      }
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
+      try { canvas.width = 0; canvas.height = 0; } catch { /* 忽略 */ }
       mask._closeBoard = null;
       mask.remove();
       resolve(result);
@@ -941,13 +1225,15 @@ function openDrawingBoard(opts) {
         syncSizeSlider();
       });
     });
-    sizeRangeEl.addEventListener('input', () => {
+    const onSizeChange = () => {
       const val = parseFloat(sizeRangeEl.value);
       if (!Number.isFinite(val)) return;
       if (tool === 'eraser') eraserWidth = val;
       else penWidth = val;
       syncSizeSlider();
-    });
+    };
+    sizeRangeEl.addEventListener('input', onSizeChange);
+    sizeRangeEl.addEventListener('change', onSizeChange);
     syncSizeSlider();
     gridBtn.addEventListener('click', () => {
       showGrid = !showGrid;
@@ -1001,7 +1287,9 @@ function openDrawingBoard(opts) {
             try { res(dataUrlToBlob(outCanvas.toDataURL('image/jpeg', 0.92))); } catch (err) { rej(err); }
           }
         });
-        const file = new File([blob], '手写画板.jpg', { type: 'image/jpeg' });
+        outCanvas.width = 0;
+        outCanvas.height = 0;
+        const file = makeImageFile(blob, '手写画板.jpg', 'image/jpeg');
         finish({ action, file });
       } catch (err) {
         toast((err && err.message) || '导出画板失败，请重试', false);
@@ -1062,9 +1350,9 @@ function openBoardSubmissionsModal(opts) {
       </select>
       <select id="sv-verdict" aria-label="按结果筛选">
         <option value="">全部结果</option>
-        <option value="AC" ${curVerdict === 'AC' ? 'selected' : ''}>AC</option>
-        <option value="WA" ${curVerdict === 'WA' ? 'selected' : ''}>WA</option>
-        <option value="pending" ${curVerdict === 'pending' ? 'selected' : ''}>判题中</option>
+        <option value="AC" ${curVerdict === 'AC' ? 'selected' : ''}>Accept</option>
+        <option value="WA" ${curVerdict === 'WA' ? 'selected' : ''}>Wrong Answer</option>
+        <option value="pending" ${curVerdict === 'pending' ? 'selected' : ''}>Pending...</option>
         <option value="error" ${curVerdict === 'error' ? 'selected' : ''}>判题异常</option>
       </select>
       <button type="button" class="btn ghost sm" id="sv-refresh">刷新</button>
@@ -1195,3 +1483,115 @@ function openBoardSubmissionsModal(opts) {
 
   loadList();
 }
+
+/* ---------- 排行榜关注列表（按比赛隔离存储于 localStorage） ---------- */
+const BoardFollow = {
+  _key(contestId) {
+    return `acmath_follows_${contestId || 'default'}`;
+  },
+  list(contestId) {
+    try {
+      const raw = storageGet(this._key(contestId));
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter(x => typeof x === 'string' && x.trim()) : [];
+    } catch { return []; }
+  },
+  _save(contestId, arr) {
+    storageSet(this._key(contestId), JSON.stringify(arr));
+  },
+  has(contestId, username) {
+    const norm = String(username || '').trim().toLowerCase();
+    if (!norm) return false;
+    return this.list(contestId).some(x => x.toLowerCase() === norm);
+  },
+  add(contestId, username) {
+    const clean = String(username || '').trim();
+    if (!clean) return false;
+    const cur = this.list(contestId);
+    if (cur.some(x => x.toLowerCase() === clean.toLowerCase())) return false;
+    cur.push(clean);
+    this._save(contestId, cur);
+    return true;
+  },
+  remove(contestId, username) {
+    const norm = String(username || '').trim().toLowerCase();
+    const cur = this.list(contestId);
+    const next = cur.filter(x => x.toLowerCase() !== norm);
+    if (next.length === cur.length) return false;
+    this._save(contestId, next);
+    return true;
+  },
+  toggle(contestId, username) {
+    if (this.has(contestId, username)) {
+      this.remove(contestId, username);
+      return false;
+    }
+    this.add(contestId, username);
+    return true;
+  },
+  clear(contestId) {
+    this._save(contestId, []);
+  },
+  // 将榜单行拆分为：前 x 行（已关注选手，按原排名升序） + 其余未关注选手（按原排名升序）
+  orderRows(contestId, rows) {
+    const followedSet = new Set(this.list(contestId).map(x => x.toLowerCase()));
+    const followed = [];
+    const rest = [];
+    for (const r of (rows || [])) {
+      if (followedSet.has(String(r.username || '').trim().toLowerCase())) followed.push(r);
+      else rest.push(r);
+    }
+    return { followed, rest, ordered: [...followed, ...rest], followedSet };
+  },
+  // 按输入文本匹配当前榜单选手（优先精确匹配，其次唯一子串匹配）
+  resolveTarget(rows, rawInput) {
+    const q = String(rawInput || '').trim();
+    if (!q) return { error: '请输入要关注的选手用户名' };
+    const low = q.toLowerCase();
+    const exact = (rows || []).find(r => String(r.username || '').trim().toLowerCase() === low);
+    if (exact) return { username: exact.username };
+    const partials = (rows || []).filter(r => String(r.username || '').trim().toLowerCase().includes(low));
+    if (partials.length === 1) return { username: partials[0].username };
+    if (partials.length > 1) {
+      const sample = partials.slice(0, 3).map(r => r.username).join('、');
+      return { error: `匹配到多位选手（${sample}${partials.length > 3 ? ' 等' : ''}），请输入完整用户名` };
+    }
+    return { error: `当前榜单中未找到选手「${q}」` };
+  },
+  // 跨端自定义联想下拉（解决 iOS Safari / 微信等内置浏览器不支持 <datalist> 的问题）
+  bindAutocomplete(inputEl, rows, contestId, onPick) {
+    if (!inputEl || !inputEl.parentElement) return;
+    const host = inputEl.parentElement;
+    let menu = host.querySelector('.follow-suggest');
+    if (!menu) {
+      menu = document.createElement('div');
+      menu.className = 'follow-suggest hidden';
+      host.appendChild(menu);
+    }
+    const hide = () => menu.classList.add('hidden');
+    const render = () => {
+      const q = String(inputEl.value || '').trim().toLowerCase();
+      if (!q) { hide(); return; }
+      const followedSet = new Set(this.list(contestId).map(x => x.toLowerCase()));
+      const matched = (rows || [])
+        .filter(r => String(r.username || '').toLowerCase().includes(q))
+        .slice(0, 8);
+      if (!matched.length) { hide(); return; }
+      menu.innerHTML = matched.map(r => {
+        const done = followedSet.has(String(r.username || '').trim().toLowerCase());
+        return `<button type="button" class="follow-suggest-item${done ? ' is-followed' : ''}" data-pick="${esc(r.username)}"><span class="fs-name">${esc(r.username)}</span><span class="fs-meta">#${r.rank} · ${done ? '已关注' : '关注'}</span></button>`;
+      }).join('');
+      menu.classList.remove('hidden');
+    };
+    inputEl.addEventListener('input', render);
+    inputEl.addEventListener('focus', render);
+    inputEl.addEventListener('blur', () => setTimeout(hide, 160));
+    menu.addEventListener('mousedown', e => e.preventDefault());
+    menu.addEventListener('click', e => {
+      const btn = e.target.closest('[data-pick]');
+      if (!btn) return;
+      hide();
+      if (typeof onPick === 'function') onPick(btn.dataset.pick);
+    });
+  }
+};

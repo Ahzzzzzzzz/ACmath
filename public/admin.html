@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.3">
+  <link rel="stylesheet" href="css/style.css?v=0.6.4">
 </head>
 <body>
   <header class="topbar">
@@ -166,9 +166,9 @@
             <div><label>按判定结果筛选</label>
               <select id="j-verdict">
                 <option value="">全部</option>
-                <option value="pending">判题中</option>
-                <option value="AC">AC</option>
-                <option value="WA">WA</option>
+                <option value="pending">Pending...</option>
+                <option value="AC">Accept</option>
+                <option value="WA">Wrong Answer</option>
                 <option value="error">判题异常</option>
               </select>
             </div>
@@ -200,7 +200,7 @@
         <div class="card">
           <h2>导出选手提交报告（PDF）</h2>
           <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            报告包含该选手每次提交的时间、题号、判定结果（AC/WA）、判题理由与提交图片。建议赛后导出。
+            报告包含该选手每次提交的时间、题号、判定结果（Accept / Wrong Answer）、判题理由与提交图片。建议赛后导出。
           </p>
           <div class="form-row">
             <div class="grow-2"><label>选择选手</label><select id="x-user"></select></div>
@@ -215,7 +215,7 @@
         <div class="card">
           <h2>生成次管理员密码</h2>
           <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            他人凭次管理员密码登录管理后台即可进入次管理员界面，拥有除管理次管理员密码外的全部管理功能。删除密码后，对应次管理员将立即失效并退出登录。
+            他人凭次管理员密码登录管理后台即可进入次管理员界面，拥有除管理次管理员密码和删除比赛外的全部管理功能。删除密码后，对应次管理员将立即失效并退出登录。
           </p>
           <div class="form-row">
             <div class="grow-2"><label>备注（可选，便于区分）</label><input type="text" id="sa-label" placeholder="如：助教张三" maxlength="30"></div>
@@ -248,7 +248,7 @@
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.6.3"></script>
-  <script src="js/admin.js?v=0.6.3"></script>
+  <script src="js/common.js?v=0.6.4"></script>
+  <script src="js/admin.js?v=0.6.4"></script>
 </body>
 </html>

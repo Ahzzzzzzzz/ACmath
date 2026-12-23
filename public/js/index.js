@@ -2,16 +2,16 @@
 
 (async function init() {
   // 被踢下线的提示（该账号已在其他设备登录）
-  const kick = localStorage.getItem('acmath_kick_msg');
+  const kick = storageGet('acmath_kick_msg');
   if (kick) {
-    localStorage.removeItem('acmath_kick_msg');
+    storageRemove('acmath_kick_msg');
     setTimeout(() => toast(kick, false), 400);
   }
   // 只有选手令牌才默认跳转到比赛页；管理员令牌或显式浏览列表（?browse=1）停留在本页
   const browse = new URLSearchParams(location.search).has('browse');
   if (tokenRole() === 'user' && !browse) { location.href = 'contest.html'; return; }
   const fn = document.querySelector('.footer-note');
-  if (fn) fn.textContent = `ACmath v${AC_VERSION} · ICPC 制考研数学训练`;
+  if (fn) fn.textContent = `ACmath v${AC_VERSION}`;
   const listEl = document.getElementById('contest-list');
   try {
     const contests = await API.get('/api/contests');
@@ -24,7 +24,6 @@
         ${statusChip(c.status)}
         <div class="name">${esc(c.name)}</div>
         <div class="time">${fmtDate(c.start_time)} ～ ${fmtDate(c.end_time)}</div>
-        ${c.status === 'ended' ? '<div class="card-hint">点击直接进入查看题目、终榜与他人提交，选手可凭密码导出 PDF →</div>' : ''}
       </div>
     `).join('');
     listEl.querySelectorAll('.contest-card').forEach(card => {

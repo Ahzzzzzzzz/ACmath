@@ -5,6 +5,8 @@ const state = {
   me: null,
   publicView: false,   // 赛后公开浏览模式（无需密码登录）
   maxImages: 6,        // 单次提交允许上传的最大图片张数（由服务端配置下发）
+  submitCooldownSec: 10, // 提交冷却间隔（秒，由服务端配置下发）
+  cooldownUntil: 0,    // 客户端本地冷却截止时间戳（ms）
   boardDrafts: {},     // 各题手写画板暂存草稿（按 problem_id 隔离）
   problems: [],
   problemsLoaded: false,
@@ -23,7 +25,7 @@ let askingUsername = null;
 function sessionFail(err) {
   API.clearToken();
   const msg = (err && err.message) || '';
-  if (msg.includes('其他设备')) localStorage.setItem('acmath_kick_msg', msg);
+  if (msg.includes('其他设备')) storageSet('acmath_kick_msg', msg);
   location.href = 'index.html';
 }
 
@@ -33,13 +35,7 @@ async function triggerPdfDownload(res, fallbackName) {
   const cd = res.headers.get('Content-Disposition') || '';
   const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
   const fname = m ? decodeURIComponent(m[1]) : fallbackName;
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = fname;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  downloadBlob(blob, fname);
 }
 
 async function downloadMyReportPdf(btn) {
@@ -130,7 +126,7 @@ function openPasswordPdfModal() {
   const urlContestId = parseInt(new URLSearchParams(location.search).get('contest_id'), 10) || null;
   const role = tokenRole();
   const fn = document.querySelector('.footer-note');
-  if (fn) fn.textContent = `ACmath v${AC_VERSION} · ICPC 制考研数学训练`;
+  if (fn) fn.textContent = `ACmath v${AC_VERSION}`;
 
   const logoutEl = document.getElementById('logout');
   logoutEl.addEventListener('click', e => {
@@ -171,7 +167,7 @@ function openPasswordPdfModal() {
       try {
         const data = await API.post('/api/login', { contest_id: state.contest.id, password: pwd });
         API.setToken(data.token);
-        localStorage.setItem('acmath_tab', 'records');
+        storageSet('acmath_tab', 'records');
         toast('登录成功，正在加载你的提交记录…');
         location.href = `contest.html?contest_id=${state.contest.id}`;
       } catch (err) {
@@ -220,7 +216,7 @@ function openPasswordPdfModal() {
       await loadPublicContest(urlContestId);
     } catch (err) {
       if (err && (err.status === 403 || err.status === 404)) {
-        localStorage.setItem('acmath_kick_msg', err.message || '无法进入该比赛');
+        storageSet('acmath_kick_msg', err.message || '无法进入该比赛');
         location.href = tokenRole() === 'user' ? 'index.html?browse=1' : 'index.html';
         return;
       }
@@ -252,6 +248,11 @@ async function loadContest() {
   state.contest = data.contest;
   state.me = data.me;
   state.maxImages = (data.contest && data.contest.max_images) || 6;
+  if (data.contest && data.contest.submit_cooldown_sec != null) {
+    state.submitCooldownSec = Number(data.contest.submit_cooldown_sec) || 0;
+  }
+  const remMs = (data.me && Number(data.me.cooldown_remaining_ms)) || 0;
+  if (remMs > 0) state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + remMs);
   state.problems = data.problems;
   state.problemsLoaded = data.contest.status !== 'upcoming';
   if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
@@ -331,12 +332,12 @@ function ensureUsername() {
 /* ================= 刷新后恢复上次所在标签页 ================= */
 const CONTEST_TABS = ['problems', 'records', 'board'];
 function storedTab(def) {
-  const t = localStorage.getItem('acmath_tab');
+  const t = storageGet('acmath_tab');
   return CONTEST_TABS.includes(t) ? t : def;
 }
 function activateTab(tab) {
   state.tab = tab;
-  localStorage.setItem('acmath_tab', tab);
+  storageSet('acmath_tab', tab);
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.getElementById('tab-problems').classList.toggle('hidden', tab !== 'problems');
   document.getElementById('tab-records').classList.toggle('hidden', tab !== 'records');
@@ -488,11 +489,7 @@ function renderProblems() {
     let statusHtml = '';
     if (!state.publicView) {
       const st = myProblemStatus(p.id);
-      const chip = st === 'AC' ? '<span class="chip AC">AC</span>'
-        : st === 'WA' ? '<span class="chip WA">WA</span>'
-        : st === 'pending' ? '<span class="chip pending">判题中</span>'
-        : st === 'error' ? '<span class="chip error">判题异常</span>'
-        : '<span class="chip upcoming">未提交</span>';
+      const chip = st ? verdictChip(st) : '<span class="chip upcoming">未提交</span>';
       statusHtml = `<div class="status">${chip}</div>`;
     }
     return `
@@ -534,14 +531,14 @@ function openProblem(pid) {
       ? `<div id="submit-area">
            <label>${typeHint}</label>
            <div class="upload-actions">
-             <span class="btn upload-btn${canSubmit ? '' : ' disabled'}">
+             <label class="btn upload-btn${canSubmit ? '' : ' disabled'}">
                <span>选择图片 / 文件</span>
                <input type="file" id="img-input" accept="image/*" multiple aria-label="选择图片或文件" ${canSubmit ? '' : 'disabled'}>
-             </span>
-             <span class="btn upload-btn upload-camera-btn${canSubmit ? '' : ' disabled'}">
+             </label>
+             <label class="btn upload-btn upload-camera-btn${canSubmit ? '' : ' disabled'}">
                <span>拍照上传</span>
                <input type="file" id="camera-input" accept="image/*" capture="environment" aria-label="拍照上传" ${canSubmit ? '' : 'disabled'}>
-             </span>
+             </label>
              <button type="button" class="btn upload-btn upload-draw-btn" id="draw-btn" ${canSubmit ? '' : 'disabled'}>${hasDraft ? '手写画板（有草稿）' : '手写画板'}</button>
              <button type="button" class="btn upload-btn upload-paste-btn" id="paste-btn" ${canSubmit ? '' : 'disabled'}>粘贴图片</button>
            </div>
@@ -562,10 +559,17 @@ function openProblem(pid) {
   let pasteSeq = 0;
   let drawSeq = 0;
   let onDocPaste = null;
+  let submitting = false;
+  let cooldownTimer = null;
 
   const cleanupResources = () => {
     closeImageCropper();
     closeDrawingBoard();
+    closeImageLightbox();
+    if (cooldownTimer) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
     if (onDocPaste) {
       document.removeEventListener('paste', onDocPaste);
       onDocPaste = null;
@@ -594,22 +598,55 @@ function openProblem(pid) {
     const rawUrl = `/api/files/statements/${encodeURIComponent(p.statement_image)}`;
     statementResolvedUrl = readOnlyEnded ? rawUrl : tokenUrl(rawUrl);
     stmtImg.src = statementResolvedUrl;
+    stmtImg.title = '点击放大查看题面';
     stmtImg.classList.remove('hidden');
+    stmtImg.addEventListener('click', () => {
+      openImageLightbox(statementResolvedUrl, `${p.letter}. ${p.title || '题面图片'}`);
+    });
   }
 
   mask.querySelector('#close').addEventListener('click', closeModal);
   if (readOnlyEnded) return;
 
+  const submitBtn = mask.querySelector('#submit');
+  const syncSubmitCooldownBtn = () => {
+    if (!submitBtn || !canSubmit || submitting) return;
+    const remMs = state.cooldownUntil - Date.now();
+    if (remMs > 0) {
+      const sec = Math.max(1, Math.ceil(remMs / 1000));
+      submitBtn.disabled = true;
+      submitBtn.textContent = `提交冷却中（${sec}s）`;
+    } else {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '提交';
+    }
+  };
+  if (canSubmit && submitBtn) {
+    syncSubmitCooldownBtn();
+    cooldownTimer = setInterval(syncSubmitCooldownBtn, 250);
+  }
+
   const doSubmit = async () => {
-    const btn = mask.querySelector('#submit');
+    const btn = submitBtn;
+    if (submitting) return false;
+    const remMs = state.cooldownUntil - Date.now();
+    if (remMs > 0) {
+      const sec = Math.max(1, Math.ceil(remMs / 1000));
+      toast(`提交过于频繁，请 ${sec} 秒后再试`, false);
+      syncSubmitCooldownBtn();
+      return false;
+    }
     if (btn.disabled) return false;
+    submitting = true;
     btn.disabled = true;
     try {
       let submittedCount = 0;
+      let resData = null;
       if (isImageType) {
         if (!pendingItems.length) {
           toast(p.type === 'blank' ? '请先选择、粘贴或手写答案图片' : '请先选择、粘贴或手写解答图片', false);
-          btn.disabled = false;
+          submitting = false;
+          syncSubmitCooldownBtn();
           return false;
         }
         const total = pendingItems.length;
@@ -623,21 +660,30 @@ function openProblem(pid) {
           form.append('image', dataUrlToBlob(dataUrl), `answer-${i + 1}.jpg`);
         }
         if (total > 1) toast(`正在上传 ${total} 张图片…`);
-        await API.post('/api/submissions', form, true);
+        resData = await API.post('/api/submissions', form, true);
       } else {
         const val = mask.querySelector('#ans-input').value;
-        if (!val.trim()) { toast('请填写答案', false); btn.disabled = false; return false; }
-        await API.post('/api/submissions', { problem_id: p.id, answer_text: val });
+        if (!val.trim()) { toast('请填写答案', false); submitting = false; syncSubmitCooldownBtn(); return false; }
+        resData = await API.post('/api/submissions', { problem_id: p.id, answer_text: val });
       }
+      const cdMs = resData && resData.cooldown_ms != null
+        ? Number(resData.cooldown_ms)
+        : (state.submitCooldownSec * 1000);
+      if (cdMs > 0) state.cooldownUntil = Date.now() + cdMs;
       delete state.boardDrafts[p.id];
       toast(submittedCount > 1 ? `已提交 ${submittedCount} 张图片，等待 AI 判题…` : '已提交，等待 AI 判题…');
+      submitting = false;
       closeModal();
       await refreshMine();
       renderProblems();
       renderRecords();
       return true;
     } catch (err) {
+      submitting = false;
       if (err.status === 401) { closeModal(); sessionFail(err); return false; }
+      if (err.status === 429 && err.data && err.data.retry_after_ms > 0) {
+        state.cooldownUntil = Date.now() + Number(err.data.retry_after_ms);
+      }
       toast(err.message, false);
       if (err.status === 403 && err.message && err.message.includes('用户名')) {
         state.me.username = null;
@@ -646,7 +692,7 @@ function openProblem(pid) {
         ensureUsername().then(ok => { if (ok) loadScoreboard(); });
         return false;
       }
-      btn.disabled = false;
+      syncSubmitCooldownBtn();
       return false;
     }
   };
@@ -814,18 +860,33 @@ function openProblem(pid) {
         ? Array.from(cd.files).filter(f => !f.type || f.type.startsWith('image/'))
         : [];
       const raw = fromFiles.length > fromItems.length ? fromFiles : fromItems;
-      return raw.map(f => {
-        if (!f.name || f.name === 'blob' || /^image\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name)) {
-          const ext = ((f.type || '').split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
-          pasteSeq++;
-          try {
-            return new File([f], `粘贴图片-${pasteSeq}.${ext}`, { type: f.type || 'image/png' });
-          } catch {
-            return f;
+      if (raw.length) {
+        return raw.map(f => {
+          if (!f.name || f.name === 'blob' || /^image\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name)) {
+            const ext = ((f.type || '').split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+            pasteSeq++;
+            return makeImageFile(f, `粘贴图片-${pasteSeq}.${ext}`, f.type || 'image/png');
           }
+          return f;
+        });
+      }
+      // 兼容 iPad GoodNotes / Apple 备忘录 / 富文本剪贴板中的 base64 <img>
+      const html = typeof cd.getData === 'function' ? cd.getData('text/html') : '';
+      if (html) {
+        const fromHtml = [];
+        const re = /src=["'](data:image\/[a-z0-9.+-]+;base64,[^"']+)["']/gi;
+        let m;
+        while ((m = re.exec(html)) !== null && fromHtml.length < maxImages) {
+          try {
+            const blob = dataUrlToBlob(m[1]);
+            const ext = ((blob.type || '').split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+            pasteSeq++;
+            fromHtml.push(makeImageFile(blob, `粘贴图片-${pasteSeq}.${ext}`, blob.type || 'image/png'));
+          } catch { /* 忽略无效 data URL */ }
         }
-        return f;
-      });
+        if (fromHtml.length) return fromHtml;
+      }
+      return [];
     };
 
     if (previewList) {
@@ -864,7 +925,7 @@ function openProblem(pid) {
               const blob = await clipItem.getType(preferred);
               const ext = (preferred.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
               pasteSeq++;
-              files.push(new File([blob], `粘贴图片-${pasteSeq}.${ext}`, { type: preferred }));
+              files.push(makeImageFile(blob, `粘贴图片-${pasteSeq}.${ext}`, preferred));
             }
             if (files.length) {
               addFiles(files, '粘贴');
@@ -927,10 +988,7 @@ function openProblem(pid) {
         });
         if (!res || !res.file || !document.body.contains(mask)) return;
         drawSeq++;
-        let namedFile = res.file;
-        try {
-          namedFile = new File([res.file], `画板手写-${drawSeq}.jpg`, { type: 'image/jpeg' });
-        } catch { /* 回退原 File */ }
+        const namedFile = makeImageFile(res.file, `画板手写-${drawSeq}.jpg`, 'image/jpeg');
         delete state.boardDrafts[p.id];
         refreshDrawBtnLabel();
         const added = addFiles([namedFile], res.action === 'submit' ? '' : '添加画板');
@@ -1031,6 +1089,7 @@ function renderBoard() {
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const cStatus = (sb.contest && sb.contest.status) || statusOf(state.contest);
+  const contestId = (sb.contest && sb.contest.id) || (state.contest && state.contest.id);
   const canInspectSubs = cStatus === 'ended';
   const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
     : cStatus === 'upcoming' ? '未开始'
@@ -1040,6 +1099,15 @@ function renderBoard() {
   const userCount = sb.rows.length;
   const openableIds = new Set(state.problems.map(p => p.id));
 
+  // 实时榜单重渲染时保留关注输入框的内容与光标焦点
+  const prevInput = el.querySelector('#board-follow-input');
+  const preserveInput = prevInput && document.activeElement === prevInput
+    ? { val: prevInput.value, start: prevInput.selectionStart, end: prevInput.selectionEnd }
+    : (prevInput && prevInput.value ? { val: prevInput.value, focused: false } : null);
+
+  const { followed, ordered, followedSet } = BoardFollow.orderRows(contestId, sb.rows);
+  const followedCount = followed.length;
+
   const toolbar = `
     <div class="board-head">
       <div class="board-stats">
@@ -1047,16 +1115,28 @@ function renderBoard() {
         <span class="board-stat">选手 <b>${userCount}</b></span>
         <span class="board-stat">通过 <b>${totalAc}</b></span>
         <span class="board-stat">提交 <b>${totalSub}</b></span>
-        ${canInspectSubs ? '<span class="board-hint">点击成绩格或选手名可查看他人提交</span>' : ''}
       </div>
       <div class="board-legend">
         <span class="leg"><i class="sw fb">★</i>一血</span>
         <span class="leg"><i class="sw ac">+</i>通过</span>
         <span class="leg"><i class="sw wa">-</i>未通过</span>
-        <span class="leg"><i class="sw pend">…</i>判题中</span>
+        <span class="leg"><i class="sw pend">…</i>Pending...</span>
         ${canInspectSubs ? '<button class="btn ghost sm" id="board-all-subs">查看全部提交</button>' : ''}
         ${state.publicView ? '<button class="btn ghost sm" id="pub-board-refresh">刷新</button>' : ''}
       </div>
+    </div>
+    <div class="board-follow-bar">
+      <div class="follow-input-group">
+        <input type="text" id="board-follow-input" placeholder="输入用户名关注选手（点击星标也可快速关注）" autocomplete="off">
+        <button type="button" class="btn sm" id="board-follow-add">关注</button>
+      </div>
+      ${followedCount > 0 ? `
+        <div class="follow-tags">
+          <span class="follow-tags-label">已置顶关注 ${followedCount} 人：</span>
+          ${followed.map(r => `<span class="follow-tag"><i>★</i>${esc(r.username)}<button type="button" class="follow-tag-rm" data-unfollow="${esc(r.username)}" title="取消关注">×</button></span>`).join('')}
+          <button type="button" class="follow-clear-btn" id="board-follow-clear">清空</button>
+        </div>
+      ` : ''}
     </div>`;
 
   // ICPC 现代风格：排名 | 选手 | 解题 | 罚时 | A B C D ...（含通过率进度条与汇总行）
@@ -1085,7 +1165,7 @@ function renderBoard() {
       </tr>
     </thead>`;
 
-  const rows = sb.rows.map(r => {
+  const rows = ordered.map((r, rowIdx) => {
     const cells = sb.problems.map(p => {
       const d = (r.per && r.per[p.id]) || { solved: false, wrongs: 0, pending: 0, attempts: 0 };
       const hasSub = Boolean(d.solved || d.wrongs > 0 || d.pending > 0 || d.attempts > 0);
@@ -1103,7 +1183,7 @@ function renderBoard() {
         const tip = `${isFb ? '一血 · ' : ''}通过用时 ${d.rawTime || d.time}${d.wrongs > 0 ? `（罚时 ${d.wrongs} 次，计 ${d.time}）` : ''}${clickTip}`;
         inner = `<span class="${cls}"${clickableAttr} title="${esc(tip)}">${isFb ? '<span class="b-star">★</span>' : ''}<span class="b-main">${esc(plus)}</span><span class="b-sub">${esc(showTime)}</span></span>`;
       } else if (d.pending > 0) {
-        const tip = `判题中${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
+        const tip = `Pending...${d.wrongs > 0 ? `（已有 ${d.wrongs} 次错误）` : ''}${clickTip}`;
         inner = d.wrongs > 0
           ? `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">?</span><span class="b-sub">-${d.wrongs}</span></span>`
           : `<span class="b-tile pend${clickCls}"${clickableAttr} title="${esc(tip)}"><span class="b-main">…</span></span>`;
@@ -1117,14 +1197,21 @@ function renderBoard() {
     }).join('');
 
     const isMe = state.me && r.userId === state.me.id;
+    const isFollowed = followedSet.has(String(r.username || '').trim().toLowerCase());
+    const isFollowedLast = isFollowed && rowIdx === followedCount - 1 && followedCount < ordered.length;
+    const trCls = [
+      isMe ? 'my-row' : '',
+      isFollowed ? 'followed-row' : '',
+      isFollowedLast ? 'followed-last' : ''
+    ].filter(Boolean).join(' ');
     const rankHtml = r.solved > 0 && r.rank <= 3
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
     const userClickable = canInspectSubs && (r.totalSubs == null || r.totalSubs > 0);
     return `
-      <tr class="${isMe ? 'my-row' : ''}">
+      <tr class="${trCls}">
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
+        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -1153,6 +1240,64 @@ function renderBoard() {
   if (allSubsBtn) {
     allSubsBtn.addEventListener('click', () => openBoardSubmissionsModal({ contest: state.contest, scoreboard: sb }));
   }
+
+  // 关注功能事件绑定（输入名字关注 / 点击小星标快速关注与取消 / 标签取消 / 清空）
+  const followInput = el.querySelector('#board-follow-input');
+  const followAddBtn = el.querySelector('#board-follow-add');
+  if (followInput && preserveInput) {
+    followInput.value = preserveInput.val;
+    if (preserveInput.focused !== false) {
+      followInput.focus();
+      try { followInput.setSelectionRange(preserveInput.start, preserveInput.end); } catch { /* 忽略 */ }
+    }
+  }
+  const doFollowByInput = () => {
+    if (!followInput) return;
+    const res = BoardFollow.resolveTarget(sb.rows, followInput.value);
+    if (res.error) { toast(res.error, false); followInput.focus(); return; }
+    if (!BoardFollow.add(contestId, res.username)) {
+      toast(`已关注过「${res.username}」`);
+      followInput.value = '';
+      return;
+    }
+    followInput.value = '';
+    toast(`已关注「${res.username}」并高亮置顶`);
+    renderBoard();
+  };
+  if (followAddBtn) followAddBtn.addEventListener('click', doFollowByInput);
+  if (followInput) {
+    followInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doFollowByInput(); } });
+    BoardFollow.bindAutocomplete(followInput, sb.rows, contestId, pickedName => {
+      followInput.value = pickedName;
+      doFollowByInput();
+    });
+  }
+  const followClearBtn = el.querySelector('#board-follow-clear');
+  if (followClearBtn) {
+    followClearBtn.addEventListener('click', () => {
+      BoardFollow.clear(contestId);
+      toast('已清空关注列表');
+      renderBoard();
+    });
+  }
+  el.querySelectorAll('[data-unfollow]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const name = btn.dataset.unfollow;
+      BoardFollow.remove(contestId, name);
+      toast(`已取消关注「${name}」`);
+      renderBoard();
+    });
+  });
+  el.querySelectorAll('.follow-star').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const name = btn.dataset.followName;
+      const nowFollowed = BoardFollow.toggle(contestId, name);
+      toast(nowFollowed ? `已关注「${name}」并高亮置顶` : `已取消关注「${name}」`);
+      renderBoard();
+    });
+  });
+
   el.querySelectorAll('th.prob-h.clickable').forEach(th => {
     th.addEventListener('click', () => openProblem(parseInt(th.dataset.pid, 10)));
   });
@@ -1172,11 +1317,34 @@ function renderBoard() {
   }
 }
 
-/* ================= 实时通信 ================= */
+/* ================= 实时通信与移动端切后台恢复同步 ================= */
 function connectSocket() {
   const socket = io({ auth: { token: API.token() } });
   state.socket = socket;
-  socket.on('connect', () => { /* 已连接 */ });
+  let hasConnectedOnce = false;
+  let lastHiddenAt = 0;
+
+  const syncAfterWake = async () => {
+    try {
+      await refreshMine();
+      renderProblems();
+      renderRecords();
+      await loadScoreboard();
+    } catch { /* 会话失效时 refreshMine 会跳转 */ }
+  };
+
+  socket.on('connect', () => {
+    if (hasConnectedOnce) syncAfterWake();
+    hasConnectedOnce = true;
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      lastHiddenAt = Date.now();
+    } else if (document.visibilityState === 'visible' && lastHiddenAt && Date.now() - lastHiddenAt > 5000) {
+      lastHiddenAt = 0;
+      syncAfterWake();
+    }
+  });
   socket.on('scoreboard', sb => {
     state.scoreboard = sb;
     if (sb && sb.contest && state.contest && sb.contest.id === state.contest.id) {

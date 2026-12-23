@@ -132,13 +132,51 @@ function fileForm(problemId, filePath, field = 'image') {
   s2.on('scoreboard', () => {});
   await new Promise(res => { s1.on('connect', res); setTimeout(res, 3000); });
 
-  // 选手 1：A 题先错后对（1 次错误罚时）；B 题直接对
-  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t1)).data.problems[0].id, answer_text: 'A' }, t1);
-  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t1)).data.problems[0].id, answer_text: 'B' }, t1);
-  await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t1, true);
+  // 选手 1：A 题先错后对（1 次错误罚时）；B 题直接对（一血）
   // 选手 2：A 题直接对；B 题也对
-  await api('POST', '/api/submissions', { problem_id: (await api('GET', '/api/contest', null, t2)).data.problems[0].id, answer_text: 'B' }, t2);
-  await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t2, true);
+  const cInfo1 = (await api('GET', '/api/contest', null, t1)).data;
+  const choiceIdInit = cInfo1.problems[0].id;
+  const cooldownMs = Math.round(((cInfo1.contest && cInfo1.contest.submit_cooldown_sec) || 0) * 1000);
+  const lastSubMap = new Map();
+  const waitCooldown = async key => {
+    if (cooldownMs <= 0) return;
+    const prev = lastSubMap.get(key) || 0;
+    const wait = prev ? (prev + cooldownMs + 150 - Date.now()) : 0;
+    if (wait > 0) await new Promise(res => setTimeout(res, wait));
+  };
+  const markSub = key => lastSubMap.set(key, Date.now());
+
+  r = await api('POST', '/api/submissions', { problem_id: choiceIdInit, answer_text: 'A' }, t1);
+  ok(r.status === 200, '选手 1 首次提交成功');
+  markSub('t1');
+
+  if (cooldownMs > 0) {
+    const rapid = await api('POST', '/api/submissions', { problem_id: choiceIdInit, answer_text: 'B' }, t1);
+    ok(
+      rapid.status === 429 && /秒后再试/.test((rapid.data && rapid.data.error) || '') && (rapid.data && rapid.data.retry_after_sec >= 1),
+      `提交间隔冷却生效（${Math.round(cooldownMs / 1000)} 秒内重复提交返回 429）`
+    );
+  }
+
+  r = await api('POST', '/api/submissions', { problem_id: choiceIdInit, answer_text: 'B' }, t2);
+  ok(r.status === 200, '不同选手提交互不影响（选手 2 提交成功）');
+  markSub('t2');
+
+  await waitCooldown('t1');
+  r = await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t1, true);
+  ok(r.status === 200, '冷却结束后选手 1 提交大题成功');
+  markSub('t1');
+
+  await waitCooldown('t2');
+  await new Promise(res => setTimeout(res, 120)); // 确保大题一血归选手 1
+  r = await api('POST', '/api/submissions', fileForm(proofId, FIXTURE_ANSWER), t2, true);
+  ok(r.status === 200, '冷却结束后选手 2 提交大题成功');
+  markSub('t2');
+
+  await waitCooldown('t1');
+  r = await api('POST', '/api/submissions', { problem_id: choiceIdInit, answer_text: 'B' }, t1);
+  ok(r.status === 200, '选手 1 再次提交选择题通过');
+  markSub('t1');
 
   // 等待判题与推送
   await new Promise(res => setTimeout(res, 2500));
@@ -319,9 +357,12 @@ function fileForm(problemId, filePath, field = 'image') {
   ok(clearedAnsRes.status === 404, '清除后的标准答案图片不再可访问');
   r = await api('POST', '/api/submissions', { problem_id: blankId, answer_text: '0.5' }, t1);
   ok(r.status === 400 && /图片/.test(r.data.error), '填空题纯文本提交被拒绝（必须上传图片）');
+  await waitCooldown('t1');
   r = await api('POST', '/api/submissions', fileForm(blankId, FIXTURE_ANSWER), t1, true);
   ok(r.status === 200 && r.data.id, '填空题上传答案图片提交成功');
+  markSub('t1');
   await api('POST', '/api/submissions', { problem_id: choiceId, answer_text: 'b' }, t3b);
+  markSub('t3b');
   await new Promise(res => setTimeout(res, 1200));
   r = await api('GET', `/api/admin/submissions?contest_id=${cid}&problem_id=${blankId}`, null, admin);
   const blankSub = (r.data || [])[0];
@@ -339,8 +380,10 @@ function fileForm(problemId, filePath, field = 'image') {
   multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'page1.jpg');
   multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_STMT)]), 'page2.jpg');
   multiForm.append('image', new Blob([fs.readFileSync(FIXTURE_ANSWER)]), 'page3.jpg');
+  await waitCooldown('t3b');
   r = await api('POST', '/api/submissions', multiForm, t3b, true);
   ok(r.status === 200 && r.data.id && r.data.image_count === 3, '单次上传 3 张图片提交成功');
+  markSub('t3b');
   const multiSubId = r.data.id;
   await new Promise(res => setTimeout(res, 1200));
 
@@ -425,7 +468,9 @@ function fileForm(problemId, filePath, field = 'image') {
   const subPdfRes = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${subToken}`);
   ok(subPdfRes.status === 200, '次管理员可导出选手报告 PDF');
   r = await api('DELETE', `/api/admin/contests/${subCid}`, null, subToken);
-  ok(r.status === 200, '次管理员可删除比赛');
+  ok(r.status === 403, '次管理员不能删除比赛');
+  r = await api('DELETE', `/api/admin/contests/${subCid}`, null, admin);
+  ok(r.status === 200, '主管理员可删除次管理员创建的比赛');
 
   // 连接次管理员 Socket，验证主管理员删除次管理员密码后实时踢下线 + 令牌失效 + 无法再次登录
   const subSock = io(BASE, { auth: { token: subToken }, transports: ['websocket'] });

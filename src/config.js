@@ -35,6 +35,14 @@ if (!adminPassword) {
   }
 }
 
+const rawCooldownSec = process.env.SUBMIT_COOLDOWN_SEC;
+const parsedCooldownSec = rawCooldownSec !== undefined && rawCooldownSec !== ''
+  ? Number(rawCooldownSec)
+  : 10;
+const submitCooldownSec = Number.isFinite(parsedCooldownSec)
+  ? Math.min(Math.max(parsedCooldownSec, 0), 600)
+  : 10;
+
 module.exports = {
   root: ROOT,
   port: parseInt(process.env.PORT || '3000', 10),
@@ -47,6 +55,8 @@ module.exports = {
   submissionDir: SUBMISSION_DIR,
   dbFile: path.join(DATA_DIR, 'acmath.db'),
   maxSubmissionImages: Math.min(Math.max(parseInt(process.env.MAX_SUBMISSION_IMAGES || '6', 10) || 6, 1), 12),
+  submitCooldownSec,
+  submitCooldownMs: Math.round(submitCooldownSec * 1000),
   ai: {
     textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
     blankProvider: (process.env.AI_BLANK_PROVIDER || 'auto').toLowerCase(),

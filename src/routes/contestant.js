@@ -14,6 +14,24 @@ const { normalizeSubmission, findSubmissionByImage } = require('../images');
 
 const router = express.Router();
 
+// 选手提交冷却记录（结合内存 Map 防并发连点 + 数据库 MAX(submit_time) 抗重启）
+const lastSubmitAt = new Map();
+function getUserLastSubmitTime(userId) {
+  const mem = lastSubmitAt.get(userId) || 0;
+  const row = db.prepare('SELECT MAX(submit_time) AS last_time FROM submissions WHERE user_id = ?').get(userId);
+  const dbTime = (row && row.last_time) ? Number(row.last_time) : 0;
+  return Math.max(mem, dbTime);
+}
+function recordUserSubmitTime(userId, now) {
+  lastSubmitAt.set(userId, now);
+  if (lastSubmitAt.size > 2000) {
+    const cutoff = now - Math.max(config.submitCooldownMs, 60000);
+    for (const [uid, ts] of lastSubmitAt) {
+      if (ts < cutoff) lastSubmitAt.delete(uid);
+    }
+  }
+}
+
 // 选手提交图片存储（支持单次多图上传）
 const submissionUpload = multer({
   storage: multer.diskStorage({
@@ -35,14 +53,21 @@ router.get('/contest', requireUser, (req, res) => {
   const problems = status === 'upcoming'
     ? []
     : db.prepare('SELECT id, letter, title, type, statement_image, sort_order FROM problems WHERE contest_id = ? ORDER BY sort_order, id').all(contest.id);
+  const now = Date.now();
+  const cooldownMs = config.submitCooldownMs;
+  const lastSub = cooldownMs > 0 ? getUserLastSubmitTime(req.user.id) : 0;
+  const cooldownRemainingMs = cooldownMs > 0 && lastSub > 0
+    ? Math.max(0, lastSub + cooldownMs - now)
+    : 0;
   res.json({
     contest: {
       id: contest.id, name: contest.name,
       start_time: contest.start_time, end_time: contest.end_time,
-      status, server_time: Date.now(),
-      max_images: config.maxSubmissionImages
+      status, server_time: now,
+      max_images: config.maxSubmissionImages,
+      submit_cooldown_sec: config.submitCooldownSec
     },
-    me: { id: req.user.id, username: req.user.username },
+    me: { id: req.user.id, username: req.user.username, cooldown_remaining_ms: cooldownRemainingMs },
     problems
   });
 });
@@ -238,6 +263,23 @@ router.post('/submissions', requireUser, submissionFilesMiddleware, (req, res) =
   }
 
   const now = Date.now();
+  const cooldownMs = config.submitCooldownMs;
+  if (cooldownMs > 0) {
+    const lastTime = getUserLastSubmitTime(req.user.id);
+    const remainingMs = lastTime > 0 ? (lastTime + cooldownMs - now) : 0;
+    if (remainingMs > 0) {
+      dropFiles();
+      const retrySec = Math.max(1, Math.ceil(remainingMs / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        error: `提交过于频繁，请 ${retrySec} 秒后再试`,
+        retry_after_ms: remainingMs,
+        retry_after_sec: retrySec
+      });
+    }
+  }
+
+  recordUserSubmitTime(req.user.id, now);
   const info = db.prepare(`
     INSERT INTO submissions (contest_id, problem_id, user_id, answer_text, answer_image, answer_images, verdict, submit_time)
     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
@@ -262,7 +304,13 @@ router.post('/submissions', requireUser, submissionFilesMiddleware, (req, res) =
     })
     .catch(err => console.error('[judge] 判题失败：', err && err.message));
 
-  res.json({ id: sub.id, status: 'pending', image_count: sub.answer_images.length });
+  res.json({
+    id: sub.id,
+    status: 'pending',
+    image_count: sub.answer_images.length,
+    cooldown_sec: config.submitCooldownSec,
+    cooldown_ms: cooldownMs
+  });
 });
 
 // 题面图片（赛前不可见；赛中需登录且属本场比赛；赛后公开可看；管理员随时可看）

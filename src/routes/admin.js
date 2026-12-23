@@ -242,6 +242,9 @@ router.put('/contests/:id', (req, res) => {
 });
 
 router.delete('/contests/:id', (req, res) => {
+  if (!req.auth || req.auth.admin_type !== 'primary') {
+    return res.status(403).json({ error: '仅主管理员可删除比赛' });
+  }
   const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!c) return res.status(404).json({ error: '比赛不存在' });
   const probRows = db.prepare('SELECT statement_image, answer_image FROM problems WHERE contest_id = ?').all(c.id);

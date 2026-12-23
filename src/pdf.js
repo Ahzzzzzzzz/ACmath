@@ -75,7 +75,7 @@ function renderUserReport(doc, userId) {
     writeLine(`${i + 1}. ${s.letter} ${s.title || '（无标题）'}　提交时间：${fmtDate(s.submit_time)}`, 12, '#111');
     doc.y += 2;
     const color = s.verdict === 'AC' ? '#0a7d32' : s.verdict === 'WA' ? '#c62828' : '#888888';
-    const label = s.verdict === 'AC' ? 'AC（正确）' : s.verdict === 'WA' ? 'WA（错误）' : s.verdict === 'pending' ? '判题中' : '判题异常';
+    const label = s.verdict === 'AC' ? 'Accept（正确）' : s.verdict === 'WA' ? 'Wrong Answer（错误）' : s.verdict === 'pending' ? 'Pending...' : '判题异常';
     writeLine(`判定：${label}${s.judged_by === 'admin' ? '（管理员判定）' : ''}`, 11, color);
     doc.y += 2;
     if (s.judge_reason) {

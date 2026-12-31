@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.4">
+  <link rel="stylesheet" href="css/style.css?v=0.6.5">
 </head>
 <body>
   <header class="topbar">
@@ -56,7 +56,6 @@
         <button data-tab="board">实时榜单</button>
         <button data-tab="judge">判题中心</button>
         <button data-tab="exceptions">异常处理</button>
-        <button data-tab="export">导出报告</button>
         <button data-tab="subadmins" id="tab-btn-subadmins" class="hidden">次管理员</button>
       </nav>
 
@@ -195,21 +194,6 @@
         </div>
       </section>
 
-      <!-- 导出报告 -->
-      <section id="tab-export" class="hidden">
-        <div class="card">
-          <h2>导出选手提交报告（PDF）</h2>
-          <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-            报告包含该选手每次提交的时间、题号、判定结果（Accept / Wrong Answer）、判题理由与提交图片。建议赛后导出。
-          </p>
-          <div class="form-row">
-            <div class="grow-2"><label>选择选手</label><select id="x-user"></select></div>
-            <div><button class="btn" id="x-download">导出单人 PDF</button></div>
-            <div><button class="btn green" id="x-download-all">一键批量导出 ZIP</button></div>
-          </div>
-        </div>
-      </section>
-
       <!-- 次管理员管理（仅主管理员可见） -->
       <section id="tab-subadmins" class="hidden">
         <div class="card">
@@ -248,7 +232,7 @@
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.6.4"></script>
-  <script src="js/admin.js?v=0.6.4"></script>
+  <script src="js/common.js?v=0.6.5"></script>
+  <script src="js/admin.js?v=0.6.5"></script>
 </body>
 </html>

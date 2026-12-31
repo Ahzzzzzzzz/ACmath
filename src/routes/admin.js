@@ -10,8 +10,6 @@ const config = require('../config');
 const { requireAdmin, requirePrimaryAdmin, checkAdminPassword } = require('../auth');
 const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
-const { buildUserReport, buildUserReportBuffer } = require('../pdf');
-const { createZip } = require('../zip');
 const { SAFE_FILENAME_RE, parseAnswerImages, normalizeSubmission, collectSubmissionImages } = require('../images');
 
 const router = express.Router();
@@ -518,54 +516,6 @@ router.delete('/submissions/:id', (req, res) => {
   io.to('admin').emit('submission-deleted', sub.id);
   broadcastScoreboard(sub.contest_id, io);
   res.json({ ok: true });
-});
-
-/* ============ 赛后报告导出 ============ */
-
-router.get('/export/:userId/report.pdf', async (req, res) => {
-  const uid = parseInt(req.params.userId, 10);
-  try {
-    const file = path.join(config.dataDir, `report-${uid}-${Date.now()}.pdf`);
-    await buildUserReport(uid, file);
-    const user = db.prepare('SELECT username FROM users WHERE id = ?').get(uid);
-    res.download(file, `提交报告-${user && user.username ? user.username : uid}.pdf`, () => {
-      fs.rm(file, { force: true }, () => {});
-    });
-  } catch (err) {
-    res.status(500).json({ error: String((err && err.message) || err) });
-  }
-});
-
-// 一键批量导出整场比赛所有参赛选手 PDF 报告（打包为 ZIP）
-router.get('/export/contest/:contestId/reports.zip', async (req, res) => {
-  const cid = parseInt(req.params.contestId, 10);
-  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
-  if (!contest) return res.status(404).json({ error: '比赛不存在' });
-  const users = db.prepare(`
-    SELECT id, username FROM users
-    WHERE contest_id = ? AND (username IS NOT NULL OR EXISTS (SELECT 1 FROM submissions s WHERE s.user_id = users.id))
-    ORDER BY id
-  `).all(cid);
-  if (!users.length) return res.status(400).json({ error: '该比赛暂无可导出的选手记录' });
-  try {
-    const usedNames = new Set();
-    const entries = [];
-    for (const u of users) {
-      const pdfBuf = await buildUserReportBuffer(u.id);
-      let base = String(u.username || `选手${u.id}`).replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 60) || `选手${u.id}`;
-      let name = `提交报告-${base}.pdf`;
-      if (usedNames.has(name.toLowerCase())) name = `提交报告-${base}-${u.id}.pdf`;
-      usedNames.add(name.toLowerCase());
-      entries.push({ name, data: pdfBuf });
-    }
-    const zipBuf = createZip(entries);
-    const safeContest = String(contest.name || `比赛${cid}`).replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 60) || `比赛${cid}`;
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`${safeContest}-全部提交报告.zip`)}`);
-    res.send(zipBuf);
-  } catch (err) {
-    res.status(500).json({ error: String((err && err.message) || err) });
-  }
 });
 
 module.exports = router;

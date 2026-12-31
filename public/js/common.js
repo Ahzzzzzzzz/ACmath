@@ -1,7 +1,7 @@
 'use strict';
 
 // 前端版本号（页面底部展示，便于确认加载的是否为新版）
-const AC_VERSION = '0.6.4';
+const AC_VERSION = '0.6.5';
 
 /* ---------- 触屏能力检测（兼容 iPad + 键盘 / 二合一平板 / 手机 / 桌面） ---------- */
 (function detectTouchCapability() {
@@ -1531,6 +1531,16 @@ const BoardFollow = {
   },
   clear(contestId) {
     this._save(contestId, []);
+  },
+  // 进入比赛时默认关注自己（按比赛+选手隔离记录，手动取消后刷新不会强行加回）
+  ensureDefaultSelf(contestId, username, userId) {
+    const clean = String(username || '').trim();
+    if (!contestId || !clean) return false;
+    const initKey = `acmath_follow_self_${contestId}_${userId || ''}_${clean.toLowerCase()}`;
+    if (storageGet(initKey)) return false;
+    this.add(contestId, clean);
+    storageSet(initKey, '1');
+    return true;
   },
   // 将榜单行拆分为：前 x 行（已关注选手，按原排名升序） + 其余未关注选手（按原排名升序）
   orderRows(contestId, rows) {

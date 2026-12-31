@@ -230,7 +230,7 @@ async function loadContests(silent) {
 }
 
 /* ================= 刷新后恢复上次所在标签页与所选比赛 ================= */
-const BASE_ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions', 'export'];
+const BASE_ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions'];
 function availableTabs() {
   return A.isPrimary ? [...BASE_ADMIN_TABS, 'subadmins'] : BASE_ADMIN_TABS;
 }
@@ -263,7 +263,6 @@ async function renderAll() {
   await renderBoard();
   await renderJudge();
   await renderExceptions();
-  await renderExport();
   if (A.isPrimary) await renderSubAdmins();
 }
 
@@ -274,7 +273,6 @@ function renderTab() {
   if (A.tab === 'board') renderBoard();
   if (A.tab === 'judge') renderJudge();
   if (A.tab === 'exceptions') renderExceptions();
-  if (A.tab === 'export') renderExport();
   if (A.tab === 'subadmins' && A.isPrimary) renderSubAdmins();
 }
 
@@ -1045,83 +1043,6 @@ document.getElementById('e-rejudge-all').addEventListener('click', async () => {
     toast(`已提交 ${data.count} 个异常重判`);
     renderExceptions();
   } catch (err) { handleErr(err); }
-});
-
-/* ================= 导出报告 ================= */
-async function renderExport() {
-  const cid = currentContestId();
-  const sel = document.getElementById('x-user');
-  if (!cid) { sel.innerHTML = '<option value="">请先选择比赛</option>'; return; }
-  try {
-    const users = await API.aget('/api/admin/users?contest_id=' + cid);
-    const list = users.filter(u => u.username);
-    sel.innerHTML = '<option value="">选择选手…</option>' + list.map(u =>
-      `<option value="${u.id}">${esc(u.username)}（${u.sub_count} 次提交）</option>`).join('');
-  } catch (err) { handleErr(err); }
-}
-
-document.getElementById('x-download').addEventListener('click', async () => {
-  const uid = document.getElementById('x-user').value;
-  if (!uid) { toast('请先选择选手', false); return; }
-  const btn = document.getElementById('x-download');
-  const oldText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '正在导出…';
-  try {
-    const res = await fetch(`/api/admin/export/${encodeURIComponent(uid)}/report.pdf`, {
-      headers: { Authorization: 'Bearer ' + (API.adminToken() || '') }
-    });
-    if (!res.ok) {
-      let data = null;
-      try { data = await res.json(); } catch { /* 非 JSON */ }
-      const err = new Error((data && data.error) || `导出失败（${res.status}）`);
-      err.status = res.status;
-      throw err;
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get('Content-Disposition') || '';
-    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
-    const fname = m ? decodeURIComponent(m[1]) : `提交报告-${uid}.pdf`;
-    downloadBlob(blob, fname);
-    toast('PDF 报告已开始下载');
-  } catch (err) {
-    handleErr(err, '导出 PDF 失败');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = oldText;
-  }
-});
-
-document.getElementById('x-download-all').addEventListener('click', async () => {
-  const cid = currentContestId();
-  if (!cid) { toast('请先选择比赛', false); return; }
-  const btn = document.getElementById('x-download-all');
-  btn.disabled = true;
-  const oldText = btn.textContent;
-  btn.textContent = '正在打包导出…';
-  try {
-    const res = await fetch(`/api/admin/export/contest/${cid}/reports.zip`, {
-      headers: { Authorization: 'Bearer ' + (API.adminToken() || '') }
-    });
-    if (!res.ok) {
-      let data = null;
-      try { data = await res.json(); } catch { /* 非 JSON */ }
-      const err = new Error((data && data.error) || `导出失败（${res.status}）`);
-      err.status = res.status;
-      throw err;
-    }
-    const blob = await res.blob();
-    const cd = res.headers.get('Content-Disposition') || '';
-    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
-    const fname = m ? decodeURIComponent(m[1]) : `比赛${cid}-全部提交报告.zip`;
-    downloadBlob(blob, fname);
-    toast('批量导出成功');
-  } catch (err) {
-    handleErr(err, '批量导出失败');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = oldText;
-  }
 });
 
 /* ================= 次管理员管理（仅主管理员） ================= */

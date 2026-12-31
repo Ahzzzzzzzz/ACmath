@@ -6,10 +6,9 @@ const fs = require('fs');
 const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
-const { requireUser, requireAnyUser, loginRateLimit, loginFailed, loginSucceeded } = require('../auth');
+const { requireUser, requireAnyUser } = require('../auth');
 const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
 const { judgeSubmission } = require('../judge');
-const { buildUserReportBuffer } = require('../pdf');
 const { normalizeSubmission, findSubmissionByImage } = require('../images');
 
 const router = express.Router();
@@ -169,51 +168,6 @@ router.get('/submissions/mine', requireUser, (req, res) => {
     WHERE s.user_id = ? ORDER BY s.submit_time DESC, s.id DESC
   `).all(req.user.id).map(normalizeSubmission);
   res.json(rows);
-});
-
-// 赛后选手自助导出本人提交报告 PDF（赛前/赛中禁止访问，防止提前泄露判题理由）
-router.get('/report/mine.pdf', requireUser, async (req, res) => {
-  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(req.user.contest_id);
-  if (!contest) return res.status(404).json({ error: '比赛不存在' });
-  if (contestStatus(contest) !== 'ended') {
-    return res.status(403).json({ error: '比赛结束后才可下载判题报告' });
-  }
-  try {
-    const buf = await buildUserReportBuffer(req.user.id);
-    const safeName = String(req.user.username || req.user.id).replace(/[\\/:*?"<>|\r\n]/g, '_');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`提交报告-${safeName}.pdf`)}`);
-    res.send(buf);
-  } catch (err) {
-    res.status(500).json({ error: String((err && err.message) || err) });
-  }
-});
-
-// 赛后选手凭本场密码直接导出个人提交报告 PDF（无需登录；防暴力破解限速）
-router.post('/contests/:contestId/export-pdf', loginRateLimit, async (req, res) => {
-  const cid = parseInt(req.params.contestId, 10);
-  const pwd = String((req.body && req.body.password) || '').trim();
-  if (!cid || !pwd) return res.status(400).json({ error: '请输入你的选手密码' });
-  const contest = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
-  if (!contest) return res.status(404).json({ error: '比赛不存在' });
-  if (contestStatus(contest) !== 'ended') {
-    return res.status(403).json({ error: '比赛结束后才可导出提交报告' });
-  }
-  const user = db.prepare('SELECT * FROM users WHERE contest_id = ? AND password = ?').get(cid, pwd);
-  if (!user) {
-    loginFailed(req);
-    return res.status(403).json({ error: '密码错误' });
-  }
-  loginSucceeded(req);
-  try {
-    const buf = await buildUserReportBuffer(user.id);
-    const safeName = String(user.username || user.id).replace(/[\\/:*?"<>|\r\n]/g, '_');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`提交报告-${safeName}.pdf`)}`);
-    res.send(buf);
-  } catch (err) {
-    res.status(500).json({ error: String((err && err.message) || err) });
-  }
 });
 
 // 提交：选择题提交文本；填空题与大题提交图片（multipart，支持单次多图）

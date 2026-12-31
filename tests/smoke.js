@@ -3,7 +3,7 @@
  * 端到端冒烟测试（需服务器已启动；建议使用 mock 判题模式 .env）
  * 用法：node tests/smoke.js [http://localhost:3000]
  * 覆盖：管理员登录/建赛/传题/生成密码、选手登录/设用户名/文本与图片提交、
- *       AI 判题与罚时计分、实时排行榜推送、手动判定/重判、文件访问、PDF 导出、异常流程。
+ *       AI 判题与罚时计分、实时排行榜推送、手动判定/重判、文件访问、异常流程。
  */
 const fs = require('fs');
 const path = require('path');
@@ -228,7 +228,7 @@ function fileForm(problemId, filePath, field = 'image') {
   await new Promise(res => setTimeout(res, 1200));
 
   // 11. 文件访问控制
-  console.log('[7] 文件访问与 PDF 导出');
+  console.log('[7] 文件访问控制');
   r = await api('GET', '/api/admin/problems?contest_id=' + cid, null, admin);
   const stmtFile = r.data.find(p => p.type === 'proof').statement_image;
   ok(!!stmtFile, '题面图片存在');
@@ -245,13 +245,12 @@ function fileForm(problemId, filePath, field = 'image') {
   const own = await fetch(`${BASE}/api/files/submissions/${imgSub.answer_image}?token=${t1}`);
   ok(own.status === 200, '本人可查看自己的提交图片');
 
-  // 12. PDF 导出
+  // 12. 确认 PDF / ZIP 导出接口已下线
   const uid = rowA.userId;
-  const pdf = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${admin}`);
-  const buf = Buffer.from(await pdf.arrayBuffer());
-  ok(pdf.status === 200 && buf.length > 500, `PDF 导出成功（${buf.length} 字节）`);
-  ok(buf.subarray(0, 4).toString() === '%PDF', 'PDF 文件头正确');
-  fs.writeFileSync(path.join(__dirname, '..', 'data', 'smoke-report.pdf'), buf);
+  const adminPdfRes = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${admin}`);
+  ok(adminPdfRes.status === 404, '管理员单人 PDF 导出接口已移除（404）');
+  const adminZipRes = await fetch(`${BASE}/api/admin/export/contest/${cid}/reports.zip?token=${admin}`);
+  ok(adminZipRes.status === 404, '管理员批量 ZIP 导出接口已移除（404）');
 
   // 13. 异常流程：未开始/已结束不能提交
   console.log('[8] 边界情况');
@@ -287,16 +286,14 @@ function fileForm(problemId, filePath, field = 'image') {
   r = await api('POST', '/api/submissions', { problem_id: 1, answer_text: 'B' }, pastToken);
   ok(r.status === 403 && /已结束/.test(r.data.error), '比赛已结束不能提交');
 
-  // 13.5 赛后公开浏览（无需登录）与赛后密码导出个人 PDF
-  console.log('[8.5] 赛后公开访问与密码导出 PDF');
+  // 13.5 赛后公开浏览（无需登录）
+  console.log('[8.5] 赛后公开访问与题型校验');
   r = await api('GET', `/api/public/contests/${cid}`);
   ok(r.status === 403, '进行中比赛拒绝免密公开进入');
   r = await api('GET', `/api/public/contests/${cid}/scoreboard`);
   ok(r.status === 403, '进行中比赛拒绝免密公开查看榜单');
   r = await api('GET', `/api/public/contests/${cid}/submissions`);
   ok(r.status === 403, '进行中比赛拒绝公开查看他人提交');
-  r = await api('POST', `/api/contests/${cid}/export-pdf`, { password: pwd1 });
-  ok(r.status === 403, '进行中比赛禁止凭密码导出 PDF');
   r = await api('GET', `/api/public/contests/${futureCid}`);
   ok(r.status === 403, '未开始比赛拒绝免密公开进入');
   r = await api('GET', `/api/public/contests/${futureCid}/submissions`);
@@ -314,26 +311,10 @@ function fileForm(problemId, filePath, field = 'image') {
   const pastStmtRes = await fetch(`${BASE}/api/files/statements/${pastStmtFile}`);
   ok(pastStmtRes.status === 200, '已结束比赛题面图片无需 token 即可公开查看');
 
-  r = await api('POST', `/api/contests/${pastCid}/export-pdf`, { password: '' });
-  ok(r.status === 400, '赛后密码导出空密码被拒绝');
-  r = await api('POST', `/api/contests/${pastCid}/export-pdf`, { password: 'wrong-password' });
-  ok(r.status === 403, '赛后密码导出错误密码被拒绝');
-  const pwdPdfRes = await fetch(`${BASE}/api/contests/${pastCid}/export-pdf`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password: pastPwd })
-  });
-  const pwdPdfBuf = Buffer.from(await pwdPdfRes.arrayBuffer());
-  ok(
-    pwdPdfRes.status === 200 &&
-    (pwdPdfRes.headers.get('content-type') || '').includes('application/pdf') &&
-    pwdPdfBuf.length > 400 &&
-    pwdPdfBuf.subarray(0, 4).toString() === '%PDF',
-    `赛后凭选手密码直接导出个人 PDF 成功（${pwdPdfBuf.length} 字节）`
-  );
-  // 密码导出不应踢掉已有会话
-  r = await api('GET', '/api/contest', null, pastToken);
-  ok(r.status === 200, '赛后密码导出 PDF 不影响选手已有登录会话');
+  const minePdfRes = await fetch(`${BASE}/api/report/mine.pdf?token=${pastToken}`);
+  ok(minePdfRes.status === 404, '选手个人 PDF 导出接口已移除（404）');
+  r = await api('POST', `/api/contests/${pastCid}/export-pdf`, { password: pastPwd });
+  ok(r.status === 404, '赛后凭密码导出 PDF 接口已移除（404）');
 
   // 13.6 填空题图片提交与选择题大小写判题（mock 模式）
   const blankForm = new FormData();
@@ -373,7 +354,7 @@ function fileForm(problemId, filePath, field = 'image') {
   r = await api('GET', `/api/admin/submissions?contest_id=${cid}&problem_id=${choiceId}`, null, admin);
   ok((r.data || []).some(s => s.answer_text === 'b' && s.verdict === 'AC'), '选择题本地比对忽略大小写（b 判 AC）');
 
-  // 13.7 单次多图提交、权限隔离、超限校验、PDF 导出与删除清理
+  // 13.7 单次多图提交、权限隔离、超限校验与删除清理
   console.log('[8.7] 多图提交与权限隔离');
   const multiForm = new FormData();
   multiForm.append('problem_id', String(proofId));
@@ -408,13 +389,6 @@ function fileForm(problemId, filePath, field = 'image') {
   }
   r = await api('POST', '/api/submissions', tooManyForm, t3b, true);
   ok(r.status === 400 && /最多上传/.test(r.data.error), '超出单次最大图片张数时被拒绝');
-
-  // 含多图提交的 PDF 报告导出正常
-  r = await api('GET', `/api/admin/users?contest_id=${cid}`, null, admin);
-  const u3Row = (r.data || []).find(u => u.username === U3);
-  const multiPdf = await fetch(`${BASE}/api/admin/export/${u3Row.id}/report.pdf?token=${admin}`);
-  const multiPdfBuf = Buffer.from(await multiPdf.arrayBuffer());
-  ok(multiPdf.status === 200 && multiPdfBuf.length > 500 && multiPdfBuf.subarray(0, 4).toString() === '%PDF', '含多图提交的 PDF 报告导出成功');
 
   // 删除多图提交后，该提交全部图片均不再可访问
   r = await api('DELETE', `/api/admin/submissions/${multiSubId}`, null, admin);
@@ -465,8 +439,6 @@ function fileForm(problemId, filePath, field = 'image') {
   const subStmtRes = await fetch(`${BASE}/api/files/statements/${stmtFile}?token=${subToken}`);
   const subAnsRes = await fetch(`${BASE}/api/admin/files/answers/${proofAnsImg}?token=${subToken}`);
   ok(subStmtRes.status === 200 && subAnsRes.status === 200, '次管理员可查看题面图片与标准答案图片');
-  const subPdfRes = await fetch(`${BASE}/api/admin/export/${uid}/report.pdf?token=${subToken}`);
-  ok(subPdfRes.status === 200, '次管理员可导出选手报告 PDF');
   r = await api('DELETE', `/api/admin/contests/${subCid}`, null, subToken);
   ok(r.status === 403, '次管理员不能删除比赛');
   r = await api('DELETE', `/api/admin/contests/${subCid}`, null, admin);

@@ -29,98 +29,6 @@ function sessionFail(err) {
   location.href = 'index.html';
 }
 
-/* ================= PDF 下载与赛后密码导出 ================= */
-async function triggerPdfDownload(res, fallbackName) {
-  const blob = await res.blob();
-  const cd = res.headers.get('Content-Disposition') || '';
-  const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
-  const fname = m ? decodeURIComponent(m[1]) : fallbackName;
-  downloadBlob(blob, fname);
-}
-
-async function downloadMyReportPdf(btn) {
-  const oldText = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '正在导出…'; }
-  try {
-    const res = await fetch('/api/report/mine.pdf', {
-      headers: { Authorization: 'Bearer ' + (API.token() || '') }
-    });
-    if (!res.ok) {
-      let data = null;
-      try { data = await res.json(); } catch { /* 非 JSON */ }
-      const err = new Error((data && data.error) || `导出失败（${res.status}）`);
-      err.status = res.status;
-      if (err.status === 401) { sessionFail(err); return false; }
-      throw err;
-    }
-    const name = state.me && state.me.username ? `提交报告-${state.me.username}.pdf` : '提交报告.pdf';
-    await triggerPdfDownload(res, name);
-    toast('提交报告 PDF 已开始下载');
-    return true;
-  } catch (err) {
-    toast((err && err.message) || '导出失败', false);
-    return false;
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = oldText; }
-  }
-}
-
-async function exportPdfByPassword(contestId, rawPassword, btn) {
-  const password = String(rawPassword || '').trim();
-  if (!password) { toast('请输入你的选手密码', false); return false; }
-  const oldText = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '正在导出…'; }
-  try {
-    const res = await fetch(`/api/contests/${encodeURIComponent(contestId)}/export-pdf`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password })
-    });
-    if (!res.ok) {
-      let data = null;
-      try { data = await res.json(); } catch { /* 非 JSON */ }
-      throw new Error((data && data.error) || `导出失败（${res.status}）`);
-    }
-    await triggerPdfDownload(res, '提交报告.pdf');
-    toast('个人提交报告 PDF 已开始下载');
-    return true;
-  } catch (err) {
-    toast((err && err.message) || '导出失败', false);
-    return false;
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = oldText; }
-  }
-}
-
-function openPasswordPdfModal() {
-  if (!state.contest) return;
-  const contestId = state.contest.id;
-  const mask = openModal(`
-    <h2>凭密码导出个人提交报告（PDF）</h2>
-    <p class="login-hint">
-      比赛：<b>${esc(state.contest.name)}</b><br>
-      请输入你在本场比赛中的选手密码，验证通过后将直接下载你的个人提交报告 PDF（含提交时间、作答内容、提交图片与判题评语）。
-    </p>
-    <label>选手密码</label>
-    <input type="password" id="modal-export-pwd" placeholder="请输入你的选手密码" autocomplete="off">
-    <div class="actions">
-      <button class="btn ghost" id="cancel">取消</button>
-      <button class="btn" id="go-export">验证并导出 PDF</button>
-    </div>
-  `);
-  const input = mask.querySelector('#modal-export-pwd');
-  const btn = mask.querySelector('#go-export');
-  mask.querySelector('#cancel').addEventListener('click', closeModal);
-  const submit = async () => {
-    const ok = await exportPdfByPassword(contestId, input.value, btn);
-    if (ok) closeModal();
-    else input.focus();
-  };
-  btn.addEventListener('click', submit);
-  input.addEventListener('keydown', e => { if (e.key === 'Enter' && !btn.disabled) submit(); });
-  setTimeout(() => input.focus(), 50);
-}
-
 /* ================= 初始化 ================= */
 (async function init() {
   const urlContestId = parseInt(new URLSearchParams(location.search).get('contest_id'), 10) || null;
@@ -139,28 +47,12 @@ function openPasswordPdfModal() {
     location.href = 'index.html';
   });
 
-  const dlReportBtn = document.getElementById('dl-my-report');
-  if (dlReportBtn) {
-    dlReportBtn.addEventListener('click', () => downloadMyReportPdf(dlReportBtn));
-  }
-
-  // 公开浏览模式下，提交记录页内置的密码导出 / 登录查看记录按钮
-  const pubPwdInput = document.getElementById('pub-export-pwd');
-  const pubExportBtn = document.getElementById('pub-export-pdf-btn');
+  // 公开浏览模式下，提交记录页内置的登录查看记录按钮
+  const pubPwdInput = document.getElementById('pub-login-pwd');
   const pubLoginBtn = document.getElementById('pub-login-records-btn');
-  if (pubExportBtn && pubPwdInput) {
-    const doPubExport = async () => {
-      if (!state.contest) return;
-      const ok = await exportPdfByPassword(state.contest.id, pubPwdInput.value, pubExportBtn);
-      if (ok) pubPwdInput.value = '';
-      else pubPwdInput.focus();
-    };
-    pubExportBtn.addEventListener('click', doPubExport);
-    pubPwdInput.addEventListener('keydown', e => { if (e.key === 'Enter' && !pubExportBtn.disabled) doPubExport(); });
-  }
   if (pubLoginBtn && pubPwdInput) {
-    pubLoginBtn.addEventListener('click', async () => {
-      if (!state.contest) return;
+    const doPubLogin = async () => {
+      if (!state.contest || pubLoginBtn.disabled) return;
       const pwd = pubPwdInput.value.trim();
       if (!pwd) { toast('请输入你的选手密码', false); pubPwdInput.focus(); return; }
       pubLoginBtn.disabled = true;
@@ -175,7 +67,9 @@ function openPasswordPdfModal() {
         pubLoginBtn.disabled = false;
         pubPwdInput.focus();
       }
-    });
+    };
+    pubLoginBtn.addEventListener('click', doPubLogin);
+    pubPwdInput.addEventListener('keydown', e => { if (e.key === 'Enter') doPubLogin(); });
   }
 
   let usePublic = false;
@@ -256,6 +150,9 @@ async function loadContest() {
   state.problems = data.problems;
   state.problemsLoaded = data.contest.status !== 'upcoming';
   if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
+  if (state.me && state.me.username) {
+    BoardFollow.ensureDefaultSelf(state.contest.id, state.me.username, state.me.id);
+  }
   document.getElementById('contest-name').textContent = state.contest.name;
   document.getElementById('who').textContent = state.me.username ? `选手：${state.me.username}` : '';
   document.getElementById('logout').textContent = '退出';
@@ -305,6 +202,9 @@ function ensureUsername() {
       try {
         const res = await API.post('/api/username', { username: input.value });
         state.me.username = res.username;
+        if (state.contest) {
+          BoardFollow.ensureDefaultSelf(state.contest.id, state.me.username, state.me.id);
+        }
         document.getElementById('who').textContent = `选手：${state.me.username}`;
         toast('用户名设置成功');
         askingUsername = null;
@@ -363,27 +263,10 @@ function renderBanner() {
   lastBannerStatus = st;
   if (st === 'ended') {
     if (state.publicView) {
-      el.innerHTML = `
-        <div class="banner ended banner-flex">
-          <span>比赛已结束，当前为赛后公开浏览模式，可查看题目、终榜，并在排行榜点击成绩格查看他人提交；参赛选手可凭密码导出个人 PDF。</span>
-          <span class="banner-actions">
-            <button class="btn sm" id="banner-pwd-pdf">凭密码导出我的 PDF</button>
-          </span>
-        </div>`;
+      el.innerHTML = `<div class="banner ended">比赛已结束，当前为赛后公开浏览模式，可查看题目、终榜，并在排行榜点击成绩格查看他人提交。</div>`;
     } else {
-      el.innerHTML = `
-        <div class="banner ended banner-flex">
-          <span>比赛已结束，可查看题目、判题评语，并在排行榜点击成绩格查看他人提交（无法继续提交）。</span>
-          <span class="banner-actions">
-            <button class="btn sm" id="banner-my-pdf">下载我的提交报告（PDF）</button>
-            <button class="btn ghost sm" id="banner-pwd-pdf">凭密码导出 PDF</button>
-          </span>
-        </div>`;
+      el.innerHTML = `<div class="banner ended">比赛已结束，可查看题目、判题评语，并在排行榜点击成绩格查看他人提交（无法继续提交）。</div>`;
     }
-    const myPdfBtn = el.querySelector('#banner-my-pdf');
-    if (myPdfBtn) myPdfBtn.addEventListener('click', () => downloadMyReportPdf(myPdfBtn));
-    const pwdPdfBtn = el.querySelector('#banner-pwd-pdf');
-    if (pwdPdfBtn) pwdPdfBtn.addEventListener('click', openPasswordPdfModal);
     return;
   }
   const map = {
@@ -1022,7 +905,7 @@ function openProblem(pid) {
   mask.querySelector('#submit').addEventListener('click', doSubmit);
 }
 
-/* ================= 提交记录（赛时隐藏判题理由；赛后自动解锁评语与个人 PDF 报告） ================= */
+/* ================= 提交记录（赛时隐藏判题理由；赛后自动解锁评语） ================= */
 function renderRecords() {
   const pubBox = document.getElementById('records-public-box');
   const authBox = document.getElementById('records-auth-box');

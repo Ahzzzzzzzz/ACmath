@@ -9,6 +9,7 @@ const db = require('../db');
 const config = require('../config');
 const { requireAdmin, requirePrimaryAdmin, checkAdminPassword } = require('../auth');
 const { computeScoreboard, broadcastScoreboard, contestStatus } = require('../scoreboard');
+const { INITIAL_DISPLAY_RATING, INITIAL_INTERNAL_RATING, calculateContestRatings } = require('../rating');
 const { judgeSubmission } = require('../judge');
 const { SAFE_FILENAME_RE, parseAnswerImages, normalizeSubmission, collectSubmissionImages } = require('../images');
 
@@ -27,6 +28,45 @@ const problemFilesMiddleware = problemUpload.fields([
   { name: 'statement_image', maxCount: 1 },
   { name: 'answer_image', maxCount: 1 }
 ]);
+
+// 比赛题解 PDF 上传存储（上限 50MB）
+const editorialUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, config.editorialDir),
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.pdf`)
+  }),
+  limits: { fileSize: 50 * 1024 * 1024 }
+});
+const editorialFileMiddleware = editorialUpload.fields([
+  { name: 'editorial', maxCount: 1 },
+  { name: 'pdf', maxCount: 1 },
+  { name: 'file', maxCount: 1 }
+]);
+
+function isValidPdfFile(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(5);
+    const bytes = fs.readSync(fd, buf, 0, 5, 0);
+    fs.closeSync(fd);
+    return bytes === 5 && buf.toString('ascii') === '%PDF-';
+  } catch {
+    return false;
+  }
+}
+
+function decodeOriginalFilename(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'editorial.pdf';
+  // Multer 在部分环境下按 latin1 解码 multipart 中文文件名，若还原为有效 UTF-8 且包含非 ASCII 字符则采用
+  try {
+    const decoded = Buffer.from(s, 'latin1').toString('utf8');
+    if (decoded && !decoded.includes('\ufffd') && /[^\x00-\x7f]/.test(decoded)) {
+      return decoded.replace(/[\r\n\\/:*?"<>|]+/g, '_').slice(0, 120);
+    }
+  } catch { /* 回退原名 */ }
+  return s.replace(/[\r\n\\/:*?"<>|]+/g, '_').slice(0, 120);
+}
 
 // 随机密码字符集：数字 + 大小写字母（去掉易混淆的 0O1lI）
 const ALNUM = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
@@ -211,9 +251,36 @@ router.get('/scoreboard', (req, res) => {
 
 /* ============ 比赛管理 ============ */
 
+function parseMaxParticipants(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { value: null };
+  const s = String(raw).trim();
+  if (!/^\d+$/.test(s)) return { error: '人数限制须为 1 ~ 100000 的整数（留空或填 0 表示不限）' };
+  const n = parseInt(s, 10);
+  if (n === 0) return { value: null };
+  if (n < 1 || n > 100000) return { error: '人数限制须在 1 ~ 100000 之间（留空或填 0 表示不限）' };
+  return { value: n };
+}
+
 router.get('/contests', (req, res) => {
   const now = Date.now();
-  res.json(db.prepare('SELECT * FROM contests ORDER BY id DESC').all().map(c => ({ ...c, status: contestStatus(c, now) })));
+  const rows = db.prepare(`
+    SELECT c.*,
+           (SELECT COUNT(*) FROM users u WHERE u.contest_id = c.id AND u.username IS NOT NULL) AS participant_count,
+           (SELECT COUNT(*) FROM submissions s WHERE s.contest_id = c.id AND s.verdict IN ('pending', 'error')) AS pending_count
+    FROM contests c ORDER BY c.id DESC
+  `).all();
+  res.json(rows.map(c => ({
+    ...c,
+    max_participants: c.max_participants ?? null,
+    is_rated: Boolean(c.is_rated),
+    rating_applied: Boolean(c.rating_applied),
+    rating_applied_at: c.rating_applied_at || null,
+    author: c.author || '',
+    has_editorial: Boolean(c.editorial_pdf),
+    editorial_pdf: c.editorial_pdf || null,
+    editorial_name: c.editorial_name || null,
+    status: contestStatus(c, now)
+  })));
 });
 
 router.post('/contests', (req, res) => {
@@ -222,8 +289,13 @@ router.post('/contests', (req, res) => {
   const e = parseInt(req.body && req.body.end_time, 10);
   if (!name || !s || !e) return res.status(400).json({ error: '请填写比赛名称与起止时间' });
   if (e <= s) return res.status(400).json({ error: '结束时间必须晚于开始时间' });
-  const info = db.prepare('INSERT INTO contests (name, start_time, end_time) VALUES (?, ?, ?)').run(name, s, e);
-  res.json({ id: Number(info.lastInsertRowid) });
+  const parsedMax = parseMaxParticipants(req.body && req.body.max_participants);
+  if (parsedMax.error) return res.status(400).json({ error: parsedMax.error });
+  const isRated = (req.body && (req.body.is_rated === true || req.body.is_rated === 1 || req.body.is_rated === '1')) ? 1 : 0;
+  const author = String((req.body && req.body.author) || '').trim().slice(0, 80);
+  const info = db.prepare('INSERT INTO contests (name, start_time, end_time, max_participants, is_rated, author) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(name, s, e, parsedMax.value, isRated, author);
+  res.json({ id: Number(info.lastInsertRowid), max_participants: parsedMax.value, is_rated: Boolean(isRated), author });
 });
 
 router.put('/contests/:id', (req, res) => {
@@ -234,9 +306,201 @@ router.put('/contests/:id', (req, res) => {
   const e = req.body && req.body.end_time != null ? parseInt(req.body.end_time, 10) : c.end_time;
   if (!name) return res.status(400).json({ error: '名称不能为空' });
   if (e <= s) return res.status(400).json({ error: '结束时间必须晚于开始时间' });
-  db.prepare('UPDATE contests SET name = ?, start_time = ?, end_time = ? WHERE id = ?').run(name, s, e, c.id);
+  let maxParticipants = c.max_participants ?? null;
+  if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'max_participants')) {
+    const parsedMax = parseMaxParticipants(req.body.max_participants);
+    if (parsedMax.error) return res.status(400).json({ error: parsedMax.error });
+    maxParticipants = parsedMax.value;
+  }
+  let isRated = c.is_rated ? 1 : 0;
+  if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'is_rated')) {
+    const nextRated = (req.body.is_rated === true || req.body.is_rated === 1 || req.body.is_rated === '1') ? 1 : 0;
+    if (c.rating_applied && nextRated !== isRated) {
+      return res.status(400).json({ error: '本场比赛已完成 Rating 结算，请先撤销结算后再修改计分性质' });
+    }
+    isRated = nextRated;
+  }
+  const author = (req.body && Object.prototype.hasOwnProperty.call(req.body, 'author'))
+    ? String(req.body.author || '').trim().slice(0, 80)
+    : (c.author || '');
+  db.prepare('UPDATE contests SET name = ?, start_time = ?, end_time = ?, max_participants = ?, is_rated = ?, author = ? WHERE id = ?')
+    .run(name, s, e, maxParticipants, isRated, author, c.id);
+  if (!isRated) {
+    db.prepare('UPDATE users SET is_rated = 0 WHERE contest_id = ?').run(c.id);
+  }
   broadcastScoreboard(c.id, req.app.get('io'));
+  res.json({ ok: true, max_participants: maxParticipants, is_rated: Boolean(isRated), author });
+});
+
+// 赛后一键结算本场 Rated 比赛的 Rating
+router.post('/contests/:id/settle-rating', (req, res) => {
+  const cid = parseInt(req.params.id, 10);
+  const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!c) return res.status(404).json({ error: '比赛不存在' });
+  if (!c.is_rated) return res.status(400).json({ error: '本场比赛为 Unrated，无需结算 Rating' });
+  if (contestStatus(c) !== 'ended') return res.status(400).json({ error: '仅已结束的比赛才能结算 Rating' });
+  if (c.rating_applied) return res.status(409).json({ error: '本场比赛已完成 Rating 结算，请勿重复操作' });
+
+  const force = Boolean(req.body && req.body.force);
+  const pendingCount = db.prepare(`SELECT COUNT(*) AS n FROM submissions WHERE contest_id = ? AND verdict IN ('pending', 'error')`).get(cid).n;
+  if (pendingCount > 0 && !force) {
+    return res.status(400).json({
+      error: `本场尚有 ${pendingCount} 条待判或异常提交，建议先在判题中心处理后再结算`,
+      pending_count: pendingCount
+    });
+  }
+
+  const sb = computeScoreboard(cid);
+  if (!sb) return res.status(404).json({ error: '比赛不存在' });
+
+  // 收集本场所有拥有个人账户且选择 Rated 报名的选手（按终榜顺序，动态按本场实际 Rated 人数结算）
+  const accountRows = [];
+  for (const r of sb.rows) {
+    if (!r.accountId || !r.isRatedEntry) continue;
+    const acct = db.prepare('SELECT id, rating, max_rating, internal_rating, rated_contests FROM accounts WHERE id = ?').get(r.accountId);
+    if (!acct) continue;
+    accountRows.push({
+      accountId: acct.id,
+      userId: r.userId,
+      username: r.username,
+      rating: acct.rating != null ? acct.rating : INITIAL_DISPLAY_RATING,
+      internalRating: acct.internal_rating != null ? acct.internal_rating : INITIAL_INTERNAL_RATING,
+      ratedContests: acct.rated_contests || 0,
+      solved: r.solved,
+      penalty: r.penalty
+    });
+  }
+  if (!accountRows.length) {
+    return res.status(400).json({ error: '本场比赛暂无选择 Rated 报名的选手，无法结算 Rating' });
+  }
+
+  const changes = calculateContestRatings(accountRows);
+  const now = Date.now();
+  const totalP = changes.length;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const fresh = db.prepare('SELECT rating_applied FROM contests WHERE id = ?').get(cid);
+    if (!fresh || fresh.rating_applied) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ error: '本场比赛已完成 Rating 结算，请勿重复操作' });
+    }
+    const insRc = db.prepare(`
+      INSERT INTO rating_changes (
+        contest_id, account_id, user_id, rank, expected_rank, total_participants,
+        solved, penalty, performance, old_rating, new_rating, delta,
+        old_internal_rating, new_internal_rating, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const updAcct = db.prepare(`
+      UPDATE accounts
+      SET rating = ?,
+          max_rating = CASE WHEN rated_contests = 0 THEN ? ELSE MAX(max_rating, ?) END,
+          internal_rating = ?,
+          rated_contests = rated_contests + 1
+      WHERE id = ?
+    `);
+    for (const ch of changes) {
+      insRc.run(
+        cid, ch.accountId, ch.userId, ch.rank, ch.expectedRank, totalP,
+        ch.solved, ch.penalty, ch.performance, ch.oldRating, ch.newRating, ch.delta,
+        ch.oldInternalRating, ch.newInternalRating, now
+      );
+      updAcct.run(ch.newRating, ch.newRating, ch.newRating, ch.newInternalRating, ch.accountId);
+    }
+    db.prepare('UPDATE contests SET rating_applied = 1, rating_applied_at = ? WHERE id = ?').run(now, cid);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* 忽略 */ }
+    throw err;
+  }
+
+  broadcastScoreboard(cid, req.app.get('io'));
+  const maxGain = changes.reduce((m, x) => Math.max(m, x.delta), -Infinity);
+  const maxDrop = changes.reduce((m, x) => Math.min(m, x.delta), Infinity);
+  res.json({ ok: true, count: changes.length, max_gain: maxGain, max_drop: maxDrop, changes });
+});
+
+// 撤销最近一次 Rating 结算（便于管理员赛后补改判后重新结算）
+router.delete('/contests/:id/settle-rating', (req, res) => {
+  const cid = parseInt(req.params.id, 10);
+  const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!c) return res.status(404).json({ error: '比赛不存在' });
+  if (!c.rating_applied) return res.status(400).json({ error: '本场比赛尚未结算 Rating' });
+
+  const later = db.prepare(`
+    SELECT id, name FROM contests
+    WHERE rating_applied = 1 AND id != ? AND rating_applied_at > ?
+    ORDER BY rating_applied_at DESC LIMIT 1
+  `).get(cid, c.rating_applied_at || 0);
+  if (later) {
+    return res.status(409).json({ error: `请先按时间倒序撤销更晚结算的比赛「${later.name}」` });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rcs = db.prepare('SELECT account_id, old_rating, old_internal_rating FROM rating_changes WHERE contest_id = ?').all(cid);
+    db.prepare('DELETE FROM rating_changes WHERE contest_id = ?').run(cid);
+    const updRestore = db.prepare('UPDATE accounts SET rating = ?, max_rating = ?, internal_rating = ?, rated_contests = ? WHERE id = ?');
+    const qRem = db.prepare('SELECT COUNT(*) AS cnt, MAX(new_rating) AS mx FROM rating_changes WHERE account_id = ?');
+    for (const rc of rcs) {
+      const rem = qRem.get(rc.account_id);
+      const cnt = (rem && rem.cnt) || 0;
+      const mx = cnt > 0 && rem.mx != null ? rem.mx : INITIAL_DISPLAY_RATING;
+      const oldInternal = rc.old_internal_rating != null ? rc.old_internal_rating : INITIAL_INTERNAL_RATING;
+      updRestore.run(rc.old_rating, mx, oldInternal, cnt, rc.account_id);
+    }
+    db.prepare('UPDATE contests SET rating_applied = 0, rating_applied_at = NULL WHERE id = ?').run(cid);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* 忽略 */ }
+    throw err;
+  }
+
+  broadcastScoreboard(cid, req.app.get('io'));
   res.json({ ok: true });
+});
+
+// 上传 / 替换比赛题解 PDF（管理员随时可上传，选手仅在比赛结束后可查看）
+router.post('/contests/:id/editorial', editorialFileMiddleware, (req, res) => {
+  const cid = parseInt(req.params.id, 10);
+  const uploaded =
+    (req.files && req.files.editorial && req.files.editorial[0]) ||
+    (req.files && req.files.pdf && req.files.pdf[0]) ||
+    (req.files && req.files.file && req.files.file[0]) ||
+    null;
+  const drop = () => { if (uploaded && uploaded.path) fs.rm(uploaded.path, { force: true }, () => {}); };
+
+  const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!c) { drop(); return res.status(404).json({ error: '比赛不存在' }); }
+  if (!uploaded) return res.status(400).json({ error: '请选择要上传的 PDF 题解文件' });
+  if (!isValidPdfFile(uploaded.path)) {
+    drop();
+    return res.status(400).json({ error: '仅支持上传有效的 PDF 文件' });
+  }
+
+  const savedName = path.basename(uploaded.path);
+  let origName = decodeOriginalFilename(uploaded.originalname);
+  if (!/\.pdf$/i.test(origName)) origName += '.pdf';
+
+  const oldFile = c.editorial_pdf;
+  db.prepare('UPDATE contests SET editorial_pdf = ?, editorial_name = ? WHERE id = ?')
+    .run(savedName, origName, c.id);
+  if (oldFile && oldFile !== savedName) {
+    fs.rm(path.join(config.editorialDir, oldFile), { force: true }, () => {});
+  }
+  res.json({ ok: true, has_editorial: true, editorial_pdf: savedName, editorial_name: origName });
+});
+
+// 删除比赛题解 PDF
+router.delete('/contests/:id/editorial', (req, res) => {
+  const cid = parseInt(req.params.id, 10);
+  const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(cid);
+  if (!c) return res.status(404).json({ error: '比赛不存在' });
+  const oldFile = c.editorial_pdf;
+  db.prepare('UPDATE contests SET editorial_pdf = NULL, editorial_name = NULL WHERE id = ?').run(c.id);
+  if (oldFile) fs.rm(path.join(config.editorialDir, oldFile), { force: true }, () => {});
+  res.json({ ok: true, has_editorial: false });
 });
 
 router.delete('/contests/:id', (req, res) => {
@@ -245,6 +509,9 @@ router.delete('/contests/:id', (req, res) => {
   }
   const c = db.prepare('SELECT * FROM contests WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!c) return res.status(404).json({ error: '比赛不存在' });
+  if (c.rating_applied) {
+    return res.status(400).json({ error: '本场比赛已结算 Rating，请先撤销 Rating 结算后再删除比赛' });
+  }
   const probRows = db.prepare('SELECT statement_image, answer_image FROM problems WHERE contest_id = ?').all(c.id);
   const imgs = probRows.map(p => p.statement_image).filter(Boolean);
   const ansImgs = probRows.map(p => p.answer_image).filter(Boolean);
@@ -255,6 +522,7 @@ router.delete('/contests/:id', (req, res) => {
   for (const f of imgs) fs.rm(path.join(config.statementDir, f), { force: true }, () => {});
   for (const f of ansImgs) fs.rm(path.join(config.answerDir, f), { force: true }, () => {});
   for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
+  if (c.editorial_pdf) fs.rm(path.join(config.editorialDir, c.editorial_pdf), { force: true }, () => {});
   res.json({ ok: true });
 });
 
@@ -299,6 +567,7 @@ router.post('/problems', problemFilesMiddleware, (req, res) => {
     fs.rm(ansFile.path, { force: true }, () => {});
   }
 
+  const stmtName = stmtFile ? path.basename(stmtFile.path) : null;
   const info = db.prepare(`
     INSERT INTO problems (contest_id, letter, title, type, statement_image, answer_text, answer_image, rubric, sort_order)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -306,14 +575,14 @@ router.post('/problems', problemFilesMiddleware, (req, res) => {
     cid, letter,
     String((req.body && req.body.title) || '').trim(),
     type,
-    stmtFile ? path.basename(stmtFile.path) : null,
+    stmtName,
     String((req.body && req.body.answer_text) || '').trim() || null,
     answerImage,
     String((req.body && req.body.rubric) || '').trim() || null,
     parseInt(req.body && req.body.sort_order, 10) || 0
   );
   broadcastScoreboard(cid, req.app.get('io'));
-  res.json({ id: Number(info.lastInsertRowid), letter, answer_image: answerImage });
+  res.json({ id: Number(info.lastInsertRowid), letter, statement_image: stmtName, answer_image: answerImage });
 });
 
 router.put('/problems/:id', problemFilesMiddleware, (req, res) => {
@@ -371,43 +640,31 @@ router.delete('/problems/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-/* ============ 选手管理 ============ */
+/* ============ 本场已报名选手管理 ============ */
 
 router.get('/users', (req, res) => {
   const cid = parseInt(req.query.contest_id, 10);
   if (!cid) return res.status(400).json({ error: '请选择比赛' });
   const rows = db.prepare(`
-    SELECT u.*, (SELECT COUNT(*) FROM submissions s WHERE s.user_id = u.id) AS sub_count
-    FROM users u WHERE u.contest_id = ? ORDER BY u.id
-  `).all(cid);
+    SELECT u.id, u.contest_id, u.account_id, u.username, u.is_rated, u.created_at,
+           c.is_rated AS contest_is_rated,
+           a.email AS email, a.disabled AS account_disabled,
+           (SELECT COUNT(*) FROM submissions s WHERE s.user_id = u.id) AS sub_count
+    FROM users u
+    JOIN contests c ON c.id = u.contest_id
+    LEFT JOIN accounts a ON a.id = u.account_id
+    WHERE u.contest_id = ?
+    ORDER BY u.id DESC
+  `).all(cid).map(r => ({
+    ...r,
+    is_rated: Boolean(r.contest_is_rated && r.is_rated)
+  }));
   res.json(rows);
-});
-
-// 随机生成选手密码（6~15 位字母数字）
-router.post('/users/generate', (req, res) => {
-  const cid = parseInt(req.body && req.body.contest_id, 10);
-  if (!cid) return res.status(400).json({ error: '请选择比赛' });
-  if (!db.prepare('SELECT id FROM contests WHERE id = ?').get(cid)) return res.status(404).json({ error: '比赛不存在' });
-  const count = Math.min(Math.max(parseInt(req.body && req.body.count, 10) || 10, 1), 100);
-  const len = Math.min(Math.max(parseInt(req.body && req.body.length, 10) || 8, 6), 15);
-  const created = [];
-  for (let i = 0; i < count; i++) {
-    let ok = false;
-    for (let t = 0; t < 10 && !ok; t++) {
-      const pwd = randomPassword(len);
-      try {
-        db.prepare('INSERT INTO users (contest_id, password) VALUES (?, ?)').run(cid, pwd);
-        created.push(pwd);
-        ok = true;
-      } catch { /* 密码在该比赛中重复，重新生成 */ }
-    }
-  }
-  res.json({ created });
 });
 
 router.delete('/users/:id', (req, res) => {
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(parseInt(req.params.id, 10));
-  if (!u) return res.status(404).json({ error: '选手不存在' });
+  if (!u) return res.status(404).json({ error: '报名记录不存在' });
   const subImgs = collectSubmissionImages(
     db.prepare('SELECT answer_image, answer_images FROM submissions WHERE user_id = ?').all(u.id)
   );
@@ -417,12 +674,101 @@ router.delete('/users/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// 异常处理：清除用户名（选手重新登录后可再次设置）
-router.post('/users/:id/clear-username', (req, res) => {
-  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(parseInt(req.params.id, 10));
-  if (!u) return res.status(404).json({ error: '选手不存在' });
-  db.prepare('UPDATE users SET username = NULL WHERE id = ?').run(u.id);
-  broadcastScoreboard(u.contest_id, req.app.get('io'));
+/* ============ 全站注册账户管理 ============ */
+
+async function kickAccountSockets(io, accountId, reason) {
+  if (!io) return;
+  try {
+    const sockets = await io.fetchSockets();
+    for (const s of sockets) {
+      const a = s.data && s.data.auth;
+      if (a && a.role === 'account' && a.aid === accountId) {
+        if (reason) s.emit('account-kicked', { reason });
+        setTimeout(() => { try { s.disconnect(true); } catch { /* 忽略 */ } }, 120);
+      }
+    }
+  } catch { /* 忽略连接层错误 */ }
+}
+
+router.get('/accounts', (req, res) => {
+  const q = String((req.query && req.query.q) || '').trim().toLowerCase();
+  let sql = `
+    SELECT a.id, a.email, a.username, a.disabled, a.rating, a.max_rating, a.rated_contests, a.created_at, a.last_login_at,
+           (SELECT COUNT(*) FROM users u WHERE u.account_id = a.id) AS contest_count,
+           (SELECT COUNT(*) FROM submissions s JOIN users u ON u.id = s.user_id WHERE u.account_id = a.id) AS sub_count
+    FROM accounts a
+  `;
+  const args = [];
+  if (q) {
+    sql += ' WHERE lower(a.email) LIKE ? OR lower(a.username) LIKE ?';
+    args.push(`%${q}%`, `%${q}%`);
+  }
+  sql += ' ORDER BY a.id DESC LIMIT 500';
+  res.json(db.prepare(sql).all(...args));
+});
+
+router.put('/accounts/:id', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const acct = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+  if (!acct) return res.status(404).json({ error: '账户不存在' });
+
+  const hasName = req.body && req.body.username !== undefined;
+  const hasDisabled = req.body && req.body.disabled !== undefined;
+  let nextName = acct.username;
+  if (hasName) {
+    nextName = String(req.body.username || '').trim();
+    if (!nextName) return res.status(400).json({ error: '用户名不能为空' });
+    if (nextName.length > 20) return res.status(400).json({ error: '用户名不能超过 20 个字符' });
+    if (/[\s\u0000-\u001f]/.test(nextName)) return res.status(400).json({ error: '用户名不能包含空格或控制字符' });
+    const dup = db.prepare('SELECT id FROM accounts WHERE lower(username) = lower(?) AND id != ?').get(nextName, acct.id);
+    if (dup) return res.status(409).json({ error: '该用户名已被其他账户占用' });
+    const dupReg = db.prepare(`
+      SELECT u1.contest_id FROM users u1
+      JOIN users u2 ON u2.contest_id = u1.contest_id
+      WHERE u1.account_id = ? AND u2.id != u1.id AND lower(u2.username) = lower(?)
+    `).get(acct.id, nextName);
+    if (dupReg) return res.status(409).json({ error: '该用户名在已报名比赛中与历史选手重名' });
+  }
+
+  const nextDisabled = hasDisabled ? (req.body.disabled ? 1 : 0) : acct.disabled;
+  const kicking = nextDisabled === 1 && acct.disabled !== 1;
+  db.prepare(`
+    UPDATE accounts
+    SET username = ?, disabled = ?, session_ver = session_ver + ?
+    WHERE id = ?
+  `).run(nextName, nextDisabled, kicking ? 1 : 0, acct.id);
+
+  const io = req.app.get('io');
+  if (nextName !== acct.username) {
+    const affected = db.prepare('SELECT DISTINCT contest_id FROM users WHERE account_id = ?').all(acct.id);
+    db.prepare('UPDATE users SET username = ? WHERE account_id = ?').run(nextName, acct.id);
+    for (const row of affected) broadcastScoreboard(row.contest_id, io);
+  }
+  if (kicking) {
+    await kickAccountSockets(io, acct.id, '您的账号已被管理员禁用');
+  }
+  res.json({ ok: true, username: nextName, disabled: Boolean(nextDisabled) });
+});
+
+router.delete('/accounts/:id', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const acct = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+  if (!acct) return res.status(404).json({ error: '账户不存在' });
+
+  const regRows = db.prepare('SELECT id, contest_id FROM users WHERE account_id = ?').all(acct.id);
+  const contestIds = [...new Set(regRows.map(r => r.contest_id))];
+  const subImgs = collectSubmissionImages(
+    db.prepare(`
+      SELECT s.answer_image, s.answer_images
+      FROM submissions s JOIN users u ON u.id = s.user_id
+      WHERE u.account_id = ?
+    `).all(acct.id)
+  );
+  db.prepare('DELETE FROM accounts WHERE id = ?').run(acct.id);
+  for (const f of subImgs) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
+  const io = req.app.get('io');
+  await kickAccountSockets(io, acct.id, '您的账号已被管理员删除');
+  for (const cid of contestIds) broadcastScoreboard(cid, io);
   res.json({ ok: true });
 });
 
@@ -444,6 +790,19 @@ router.get('/submissions', (req, res) => {
   res.json(db.prepare(sql).all(...args).map(normalizeSubmission));
 });
 
+function emitSubmissionJudged(io, sub, verdictOverride) {
+  if (!io || !sub) return;
+  const owner = db.prepare('SELECT account_id FROM users WHERE id = ?').get(sub.user_id);
+  if (!owner || !owner.account_id) return;
+  io.to(`account:${owner.account_id}`).emit('judged', {
+    id: sub.id,
+    contest_id: sub.contest_id,
+    user_id: sub.user_id,
+    problem_id: sub.problem_id,
+    verdict: verdictOverride || sub.verdict
+  });
+}
+
 // 手动判定（覆盖 AI 结果）
 router.post('/submissions/:id/judge', (req, res) => {
   const verdict = req.body && req.body.verdict;
@@ -454,7 +813,7 @@ router.post('/submissions/:id/judge', (req, res) => {
   db.prepare(`UPDATE submissions SET verdict = ?, judge_reason = ?, judged_by = 'admin', judged_time = ? WHERE id = ?`)
     .run(verdict, reason, Date.now(), sub.id);
   const io = req.app.get('io');
-  io.to(`contest:${sub.contest_id}`).emit('judged', { id: sub.id, user_id: sub.user_id, problem_id: sub.problem_id, verdict });
+  emitSubmissionJudged(io, sub, verdict);
   io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id)));
   broadcastScoreboard(sub.contest_id, io);
   res.json({ ok: true });
@@ -466,13 +825,14 @@ router.post('/submissions/:id/rejudge', (req, res) => {
   if (!sub) return res.status(404).json({ error: '提交不存在' });
   db.prepare(`UPDATE submissions SET verdict = 'pending', judge_reason = NULL, judged_time = NULL, judged_by = 'ai' WHERE id = ?`).run(sub.id);
   const io = req.app.get('io');
+  emitSubmissionJudged(io, sub, 'pending');
   io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(sub.id)));
   broadcastScoreboard(sub.contest_id, io);
   judgeSubmission(sub.id)
     .then(updated => {
       if (!updated) return;
       const norm = normalizeSubmission(updated);
-      io.to(`contest:${sub.contest_id}`).emit('judged', { id: norm.id, user_id: norm.user_id, problem_id: norm.problem_id, verdict: norm.verdict });
+      emitSubmissionJudged(io, norm);
       io.to('admin').emit('submission-updated', norm);
       broadcastScoreboard(sub.contest_id, io);
     })
@@ -491,12 +851,14 @@ router.post('/submissions/rejudge-error', (req, res) => {
   const io = req.app.get('io');
   for (const r of rows) {
     db.prepare(`UPDATE submissions SET verdict = 'pending', judge_reason = NULL, judged_time = NULL, judged_by = 'ai' WHERE id = ?`).run(r.id);
-    io.to('admin').emit('submission-updated', normalizeSubmission(db.prepare('SELECT * FROM submissions WHERE id = ?').get(r.id)));
+    const curSub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(r.id);
+    emitSubmissionJudged(io, curSub, 'pending');
+    io.to('admin').emit('submission-updated', normalizeSubmission(curSub));
     judgeSubmission(r.id)
       .then(updated => {
         if (!updated) return;
         const norm = normalizeSubmission(updated);
-        io.to(`contest:${norm.contest_id}`).emit('judged', { id: norm.id, user_id: norm.user_id, problem_id: norm.problem_id, verdict: norm.verdict });
+        emitSubmissionJudged(io, norm);
         io.to('admin').emit('submission-updated', norm);
         broadcastScoreboard(norm.contest_id, io);
       })
@@ -510,9 +872,15 @@ router.post('/submissions/rejudge-error', (req, res) => {
 router.delete('/submissions/:id', (req, res) => {
   const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(parseInt(req.params.id, 10));
   if (!sub) return res.status(404).json({ error: '提交不存在' });
+  const io = req.app.get('io');
+  const owner = db.prepare('SELECT account_id FROM users WHERE id = ?').get(sub.user_id);
   db.prepare('DELETE FROM submissions WHERE id = ?').run(sub.id);
   for (const f of parseAnswerImages(sub)) fs.rm(path.join(config.submissionDir, f), { force: true }, () => {});
-  const io = req.app.get('io');
+  if (owner && owner.account_id) {
+    io.to(`account:${owner.account_id}`).emit('judged', {
+      id: sub.id, contest_id: sub.contest_id, user_id: sub.user_id, problem_id: sub.problem_id, deleted: true
+    });
+  }
   io.to('admin').emit('submission-deleted', sub.id);
   broadcastScoreboard(sub.contest_id, io);
   res.json({ ok: true });

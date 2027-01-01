@@ -1,7 +1,7 @@
 'use strict';
 
 // 前端版本号（页面底部展示，便于确认加载的是否为新版）
-const AC_VERSION = '0.6.5';
+const AC_VERSION = '0.6.6';
 
 /* ---------- 触屏能力检测（兼容 iPad + 键盘 / 二合一平板 / 手机 / 桌面） ---------- */
 (function detectTouchCapability() {
@@ -161,9 +161,259 @@ function tokenRole() {
   const p = tokenPayload();
   return (p && p.role) || null;
 }
-function tokenContestId() {
+function tokenAccountId() {
   const p = tokenPayload();
-  return p && p.contest_id ? parseInt(p.contest_id, 10) : null;
+  return p && p.role === 'account' && p.aid ? parseInt(p.aid, 10) : null;
+}
+
+/* ---------- 个人账户弹窗（登录 / 邮箱验证码注册 / 找回密码） ---------- */
+function openAuthModal(opts) {
+  const initTab = (opts && ['login', 'register', 'reset'].includes(opts.initialTab)) ? opts.initialTab : 'login';
+  const hint = (opts && opts.hint) ? String(opts.hint) : '';
+  const onSuccess = (opts && typeof opts.onSuccess === 'function') ? opts.onSuccess : null;
+
+  let regTimer = null;
+  let resetTimer = null;
+  const cleanup = () => {
+    if (regTimer) { clearInterval(regTimer); regTimer = null; }
+    if (resetTimer) { clearInterval(resetTimer); resetTimer = null; }
+  };
+
+  const mask = openModal(`
+    <div class="auth-modal-head">
+      <div class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab" data-auth-tab="login" role="tab">登录</button>
+        <button type="button" class="auth-tab" data-auth-tab="register" role="tab">注册账号</button>
+        <button type="button" class="auth-tab" data-auth-tab="reset" role="tab">找回密码</button>
+      </div>
+    </div>
+    ${hint ? `<div class="auth-hint-box">${esc(hint)}</div>` : ''}
+
+    <div class="auth-pane" data-auth-pane="login">
+      <label for="auth-login-id">邮箱或用户名</label>
+      <input type="text" id="auth-login-id" placeholder="请输入注册邮箱或用户名" autocomplete="username">
+      <label for="auth-login-pwd">密码</label>
+      <input type="password" id="auth-login-pwd" placeholder="请输入登录密码" autocomplete="current-password">
+      <div class="auth-sub-row">
+        <button type="button" class="link-btn" id="auth-goto-reset">忘记密码？使用邮箱验证码重置</button>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn ghost" data-auth-cancel>取消</button>
+        <button type="button" class="btn" id="auth-login-go">登录</button>
+      </div>
+    </div>
+
+    <div class="auth-pane hidden" data-auth-pane="register">
+      <label for="auth-reg-email">邮箱</label>
+      <input type="email" id="auth-reg-email" placeholder="例如：name@qq.com" inputmode="email" autocomplete="email" maxlength="120">
+      <label for="auth-reg-code">邮箱验证码</label>
+      <div class="code-input-row">
+        <input type="text" id="auth-reg-code" placeholder="6 位数字验证码" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+        <button type="button" class="btn ghost sm code-send-btn" id="auth-reg-send">获取验证码</button>
+      </div>
+      <div class="auth-code-tip hidden" id="auth-reg-tip"></div>
+      <label for="auth-reg-user">用户名</label>
+      <input type="text" id="auth-reg-user" placeholder="排行榜展示名，不超过 20 字（不含空格）" autocomplete="nickname" maxlength="20">
+      <label for="auth-reg-pwd">设置密码</label>
+      <input type="password" id="auth-reg-pwd" placeholder="6 ~ 64 位密码" autocomplete="new-password" maxlength="64">
+      <label for="auth-reg-pwd2">确认密码</label>
+      <input type="password" id="auth-reg-pwd2" placeholder="请再次输入密码" autocomplete="new-password" maxlength="64">
+      <div class="actions">
+        <button type="button" class="btn ghost" data-auth-cancel>取消</button>
+        <button type="button" class="btn" id="auth-reg-go">注册并登录</button>
+      </div>
+    </div>
+
+    <div class="auth-pane hidden" data-auth-pane="reset">
+      <label for="auth-rst-email">注册邮箱</label>
+      <input type="email" id="auth-rst-email" placeholder="请输入注册时使用的邮箱" inputmode="email" autocomplete="email" maxlength="120">
+      <label for="auth-rst-code">邮箱验证码</label>
+      <div class="code-input-row">
+        <input type="text" id="auth-rst-code" placeholder="6 位数字验证码" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+        <button type="button" class="btn ghost sm code-send-btn" id="auth-rst-send">获取验证码</button>
+      </div>
+      <div class="auth-code-tip hidden" id="auth-rst-tip"></div>
+      <label for="auth-rst-pwd">新密码</label>
+      <input type="password" id="auth-rst-pwd" placeholder="6 ~ 64 位新密码" autocomplete="new-password" maxlength="64">
+      <label for="auth-rst-pwd2">确认新密码</label>
+      <input type="password" id="auth-rst-pwd2" placeholder="请再次输入新密码" autocomplete="new-password" maxlength="64">
+      <div class="actions">
+        <button type="button" class="btn ghost" id="auth-back-login">返回登录</button>
+        <button type="button" class="btn" id="auth-rst-go">重置密码</button>
+      </div>
+    </div>
+  `, { onClose: cleanup });
+
+  const switchTab = tab => {
+    mask.querySelectorAll('[data-auth-tab]').forEach(btn => {
+      const active = btn.dataset.authTab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    mask.querySelectorAll('[data-auth-pane]').forEach(pane => {
+      pane.classList.toggle('hidden', pane.dataset.authPane !== tab);
+    });
+    const focusMap = { login: '#auth-login-id', register: '#auth-reg-email', reset: '#auth-rst-email' };
+    const target = mask.querySelector(focusMap[tab]);
+    if (target) setTimeout(() => target.focus(), 40);
+  };
+
+  mask.querySelectorAll('[data-auth-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.authTab));
+  });
+  mask.querySelectorAll('[data-auth-cancel]').forEach(btn => btn.addEventListener('click', closeModal));
+  mask.querySelector('#auth-goto-reset').addEventListener('click', () => {
+    const idVal = mask.querySelector('#auth-login-id').value.trim();
+    if (idVal.includes('@')) mask.querySelector('#auth-rst-email').value = idVal;
+    switchTab('reset');
+  });
+  mask.querySelector('#auth-back-login').addEventListener('click', () => switchTab('login'));
+
+  const startCountdown = (btn, sec, isReset) => {
+    let left = Math.max(1, parseInt(sec, 10) || 60);
+    if (isReset) { if (resetTimer) clearInterval(resetTimer); }
+    else { if (regTimer) clearInterval(regTimer); }
+    btn.disabled = true;
+    btn.textContent = `${left}s 后重发`;
+    const timer = setInterval(() => {
+      left--;
+      if (left <= 0 || !document.body.contains(mask)) {
+        clearInterval(timer);
+        if (isReset) resetTimer = null; else regTimer = null;
+        if (document.body.contains(mask)) {
+          btn.disabled = false;
+          btn.textContent = '获取验证码';
+        }
+        return;
+      }
+      btn.textContent = `${left}s 后重发`;
+    }, 1000);
+    if (isReset) resetTimer = timer; else regTimer = timer;
+  };
+
+  const bindSendCode = (emailSel, btnSel, tipSel, purpose) => {
+    const emailEl = mask.querySelector(emailSel);
+    const btn = mask.querySelector(btnSel);
+    const tip = mask.querySelector(tipSel);
+    const isReset = purpose === 'reset';
+    btn.addEventListener('click', async () => {
+      const email = emailEl.value.trim();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+        toast('请输入有效的邮箱地址', false);
+        emailEl.focus();
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = '发送中…';
+      try {
+        const res = await API.post('/api/auth/send-code', { email, purpose });
+        const cd = (res && res.cooldown_sec) || 60;
+        startCountdown(btn, cd, isReset);
+        if (res && res.mock && res.debug_code) {
+          tip.textContent = `本地测试模式（未配置 SMTP 发信），验证码：${res.debug_code}`;
+          tip.classList.remove('hidden');
+          toast(`测试模式验证码：${res.debug_code}`);
+        } else {
+          tip.textContent = '验证码已发送至邮箱，10 分钟内有效（若未收到请检查垃圾邮件箱）';
+          tip.classList.remove('hidden');
+          toast('验证码已发送，请查收邮箱');
+        }
+      } catch (err) {
+        toast((err && err.message) || '发送失败', false);
+        if (err && err.status === 429 && err.data && err.data.retry_after_sec > 0) {
+          startCountdown(btn, err.data.retry_after_sec, isReset);
+        } else {
+          btn.disabled = false;
+          btn.textContent = '获取验证码';
+        }
+      }
+    });
+  };
+  bindSendCode('#auth-reg-email', '#auth-reg-send', '#auth-reg-tip', 'register');
+  bindSendCode('#auth-rst-email', '#auth-rst-send', '#auth-rst-tip', 'reset');
+
+  // 登录提交
+  const doLogin = async () => {
+    const btn = mask.querySelector('#auth-login-go');
+    if (btn.disabled) return;
+    const identifier = mask.querySelector('#auth-login-id').value.trim();
+    const password = mask.querySelector('#auth-login-pwd').value;
+    if (!identifier || !password) { toast('请输入邮箱（或用户名）和密码', false); return; }
+    btn.disabled = true;
+    try {
+      const data = await API.post('/api/auth/login', { identifier, password });
+      API.setToken(data.token);
+      closeModal();
+      toast(`欢迎回来，${data.account.username}`);
+      if (onSuccess) await onSuccess(data.account);
+    } catch (err) {
+      toast((err && err.message) || '登录失败', false);
+      btn.disabled = false;
+    }
+  };
+  mask.querySelector('#auth-login-go').addEventListener('click', doLogin);
+  mask.querySelector('#auth-login-id').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+  mask.querySelector('#auth-login-pwd').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+
+  // 注册提交
+  const doRegister = async () => {
+    const btn = mask.querySelector('#auth-reg-go');
+    if (btn.disabled) return;
+    const email = mask.querySelector('#auth-reg-email').value.trim();
+    const code = mask.querySelector('#auth-reg-code').value.trim();
+    const username = mask.querySelector('#auth-reg-user').value.trim();
+    const password = mask.querySelector('#auth-reg-pwd').value;
+    const password2 = mask.querySelector('#auth-reg-pwd2').value;
+    if (!email) { toast('请输入邮箱地址', false); return; }
+    if (!/^\d{6}$/.test(code)) { toast('请输入 6 位数字邮箱验证码', false); return; }
+    if (!username) { toast('请填写用户名', false); return; }
+    if (password.length < 6 || password.length > 64) { toast('密码长度需在 6 ~ 64 位之间', false); return; }
+    if (password !== password2) { toast('两次输入的密码不一致', false); return; }
+    btn.disabled = true;
+    try {
+      const data = await API.post('/api/auth/register', { email, code, username, password });
+      API.setToken(data.token);
+      closeModal();
+      toast(`注册成功，欢迎 ${data.account.username}`);
+      if (onSuccess) await onSuccess(data.account);
+    } catch (err) {
+      toast((err && err.message) || '注册失败', false);
+      btn.disabled = false;
+    }
+  };
+  mask.querySelector('#auth-reg-go').addEventListener('click', doRegister);
+  mask.querySelector('#auth-reg-pwd2').addEventListener('keydown', e => { if (e.key === 'Enter') doRegister(); });
+
+  // 重置密码提交
+  const doReset = async () => {
+    const btn = mask.querySelector('#auth-rst-go');
+    if (btn.disabled) return;
+    const email = mask.querySelector('#auth-rst-email').value.trim();
+    const code = mask.querySelector('#auth-rst-code').value.trim();
+    const newPassword = mask.querySelector('#auth-rst-pwd').value;
+    const newPassword2 = mask.querySelector('#auth-rst-pwd2').value;
+    if (!email) { toast('请输入注册邮箱', false); return; }
+    if (!/^\d{6}$/.test(code)) { toast('请输入 6 位数字邮箱验证码', false); return; }
+    if (newPassword.length < 6 || newPassword.length > 64) { toast('新密码长度需在 6 ~ 64 位之间', false); return; }
+    if (newPassword !== newPassword2) { toast('两次输入的新密码不一致', false); return; }
+    btn.disabled = true;
+    try {
+      await API.post('/api/auth/reset-password', { email, code, new_password: newPassword });
+      toast('密码已重置，请使用新密码登录');
+      mask.querySelector('#auth-login-id').value = email;
+      mask.querySelector('#auth-login-pwd').value = '';
+      btn.disabled = false;
+      switchTab('login');
+    } catch (err) {
+      toast((err && err.message) || '重置失败', false);
+      btn.disabled = false;
+    }
+  };
+  mask.querySelector('#auth-rst-go').addEventListener('click', doReset);
+  mask.querySelector('#auth-rst-pwd2').addEventListener('keydown', e => { if (e.key === 'Enter') doReset(); });
+
+  switchTab(initTab);
+  return mask;
 }
 
 /* ---------- 工具函数 ---------- */
@@ -195,6 +445,102 @@ function verdictLabel(v) {
 }
 function verdictChip(v) {
   return `<span class="chip ${esc(v)}">${esc(verdictLabel(v))}</span>`;
+}
+
+/* ---------- Rating 配色与徽标（仅展示颜色，不显示段位名称） ---------- */
+const RATING_COLORS_UI = [
+  { min: 2400, key: 'grandmaster', color: '#dc2626' },
+  { min: 2100, key: 'master', color: '#d97706' },
+  { min: 1900, key: 'cm', color: '#7c3aed' },
+  { min: 1600, key: 'expert', color: '#2563eb' },
+  { min: 1400, key: 'specialist', color: '#0284c7' },
+  { min: 1200, key: 'pupil', color: '#15803d' },
+  { min: -Infinity, key: 'newbie', color: '#6b7280' }
+];
+function ratingTierInfo(rating, ratedContests) {
+  if (!ratedContests || ratedContests <= 0) {
+    return { key: 'unrated', color: '#64748b' };
+  }
+  const r = Number.isFinite(Number(rating)) ? Number(rating) : 0;
+  for (const c of RATING_COLORS_UI) {
+    if (r >= c.min) return c;
+  }
+  return RATING_COLORS_UI[RATING_COLORS_UI.length - 1];
+}
+function ratingPill(rating, ratedContests, accountId) {
+  const tier = ratingTierInfo(rating, ratedContests);
+  const val = Math.round(Number.isFinite(Number(rating)) ? Number(rating) : 0);
+  const title = `Rating ${val} · 点击查看个人主页`;
+  if (accountId) {
+    return `<a class="rating-pill rt-${esc(tier.key)}" href="profile.html?id=${encodeURIComponent(accountId)}" title="${esc(title)}" onclick="event.stopPropagation()">${esc(val)}</a>`;
+  }
+  return `<span class="rating-pill rt-${esc(tier.key)}" title="${esc(title)}">${esc(val)}</span>`;
+}
+function ratedBadge(isRated, ratingApplied) {
+  if (!isRated) return '<span class="chip unrated">Unrated</span>';
+  if (ratingApplied) return '<span class="chip rated-done">Rated · 已结算</span>';
+  return '<span class="chip rated">Rated</span>';
+}
+function fmtRatingDelta(delta) {
+  const d = Math.round(Number(delta) || 0);
+  if (d > 0) return `<span class="r-delta pos">+${d}</span>`;
+  if (d < 0) return `<span class="r-delta neg">${d}</span>`;
+  return `<span class="r-delta zero">0</span>`;
+}
+
+/* ---------- 赛前报名模式选择弹窗（仅管理员设为 Rated 的比赛弹出，允许选手自选 Rated / Unrated） ---------- */
+function openRegisterModeModal(contest, opts) {
+  const initialRated = !(opts && opts.initialRated === false);
+  const isEdit = Boolean(opts && opts.isEdit);
+  const onConfirm = opts && typeof opts.onConfirm === 'function' ? opts.onConfirm : null;
+
+  const mask = openModal(`
+    <h2>${isEdit ? '修改报名模式' : '选择参赛模式'} · ${esc((contest && contest.name) || '比赛')}</h2>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:12px">本场比赛为 <b>Rated</b> 比赛，你可以自由选择是否计入个人 Rating（开赛前随时可更改）。</p>
+    <div class="reg-mode-group">
+      <label class="reg-mode-opt${initialRated ? ' active' : ''}" data-rm-opt="1">
+        <input type="radio" name="reg-mode" value="1" ${initialRated ? 'checked' : ''}>
+        <div>
+          <div class="reg-mode-title"><span class="chip rated">Rated</span> 计入 Rating</div>
+          <div class="reg-mode-desc">按赛前 Rating 计算预期排名，赛后结算根据本场表现更新个人 Rating 与曲线。</div>
+        </div>
+      </label>
+      <label class="reg-mode-opt${initialRated ? '' : ' active'}" data-rm-opt="0">
+        <input type="radio" name="reg-mode" value="0" ${initialRated ? '' : 'checked'}>
+        <div>
+          <div class="reg-mode-title"><span class="chip unrated">Unrated</span> 不计 Rating</div>
+          <div class="reg-mode-desc">正常答题、判题与上榜，赛后结算不影响个人 Rating。</div>
+        </div>
+      </label>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn ghost" id="rm-cancel">取消</button>
+      <button type="button" class="btn green" id="rm-confirm">${isEdit ? '保存设置' : '确认报名'}</button>
+    </div>
+  `);
+
+  const syncActive = () => {
+    const val = (mask.querySelector('input[name="reg-mode"]:checked') || {}).value;
+    mask.querySelectorAll('.reg-mode-opt').forEach(el => {
+      el.classList.toggle('active', el.dataset.rmOpt === val);
+    });
+  };
+  mask.querySelectorAll('input[name="reg-mode"]').forEach(inp => inp.addEventListener('change', syncActive));
+  mask.querySelector('#rm-cancel').addEventListener('click', closeModal);
+  const confirmBtn = mask.querySelector('#rm-confirm');
+  confirmBtn.addEventListener('click', async () => {
+    const checked = mask.querySelector('input[name="reg-mode"]:checked');
+    const isRated = checked ? checked.value === '1' : true;
+    confirmBtn.disabled = true;
+    try {
+      if (onConfirm) await onConfirm(isRated);
+      closeModal();
+    } catch (err) {
+      confirmBtn.disabled = false;
+      if (err && err.message) toast(err.message, false);
+    }
+  });
+  return mask;
 }
 
 /* ---------- 图片压缩（统一转 JPEG，控制体积） ---------- */
@@ -1337,7 +1683,10 @@ function openBoardSubmissionsModal(opts) {
         <h2 id="sv-title">提交详情</h2>
         <div class="sv-sub" id="sv-count">加载中…</div>
       </div>
-      <button type="button" class="btn ghost sm" id="sv-close-top">关闭</button>
+      <div style="display:inline-flex;gap:8px;align-items:center;flex-shrink:0">
+        <a class="btn ghost sm hidden" id="sv-profile-link" href="#">个人主页 →</a>
+        <button type="button" class="btn ghost sm" id="sv-close-top">关闭</button>
+      </div>
     </div>
     <div class="sv-filters">
       <select id="sv-user" aria-label="按选手筛选">
@@ -1394,6 +1743,15 @@ function openBoardSubmissionsModal(opts) {
     else if (u) titleEl.textContent = `${u.username} 的全部提交`;
     else if (p) titleEl.textContent = `${p.letter}. ${p.title || '题目'} · 全部提交`;
     else titleEl.textContent = `${contest.name || '本场'} · 全部提交`;
+    const profLink = mask.querySelector('#sv-profile-link');
+    if (profLink) {
+      if (u && u.accountId) {
+        profLink.href = `profile.html?id=${encodeURIComponent(u.accountId)}`;
+        profLink.classList.remove('hidden');
+      } else {
+        profLink.classList.add('hidden');
+      }
+    }
   };
 
   const fmtRelTime = submitMs => {

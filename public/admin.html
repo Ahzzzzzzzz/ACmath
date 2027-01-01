@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理后台 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.5">
+  <link rel="stylesheet" href="css/style.css?v=0.6.6">
 </head>
 <body>
   <header class="topbar">
@@ -52,7 +52,8 @@
       <nav class="tabs">
         <button data-tab="contests" class="active">比赛管理</button>
         <button data-tab="problems">题目管理</button>
-        <button data-tab="users">选手管理</button>
+        <button data-tab="users">本场选手</button>
+        <button data-tab="accounts">注册账户</button>
         <button data-tab="board">实时榜单</button>
         <button data-tab="judge">判题中心</button>
         <button data-tab="exceptions">异常处理</button>
@@ -65,8 +66,27 @@
           <h2>创建比赛</h2>
           <div class="form-row">
             <div class="grow-2"><label>比赛名称</label><input type="text" id="c-name" placeholder="如：2026 考研数学模拟赛（一）"></div>
+            <div><label>出题人（可选）</label><input type="text" id="c-author" maxlength="80"></div>
             <div><label>开始时间</label><input type="datetime-local" id="c-start"></div>
             <div><label>结束时间</label><input type="datetime-local" id="c-end"></div>
+            <div>
+              <label>计分性质</label>
+              <select id="c-rated">
+                <option value="0">Unrated（不计 Rating）</option>
+                <option value="1">Rated（计入 Rating）</option>
+              </select>
+            </div>
+            <div>
+              <label>报名人数限制</label>
+              <select id="c-limit-mode">
+                <option value="unlimited">不限人数</option>
+                <option value="limited">限制人数</option>
+              </select>
+            </div>
+            <div id="c-max-wrap" class="hidden">
+              <label>人数上限</label>
+              <input type="number" id="c-max" min="1" max="100000" value="50" inputmode="numeric" placeholder="如：50">
+            </div>
             <div><button class="btn" id="c-create">创建</button></div>
           </div>
         </div>
@@ -74,7 +94,7 @@
           <h2>比赛列表</h2>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>ID</th><th>名称</th><th>状态</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
+              <thead><tr><th>ID</th><th>名称</th><th>出题人</th><th>状态</th><th>计分性质</th><th>报名 / 上限</th><th>题解</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
               <tbody id="contests-body"></tbody>
             </table>
           </div>
@@ -124,27 +144,44 @@
         </div>
       </section>
 
-      <!-- 选手管理 -->
+      <!-- 本场选手（已报名选手） -->
       <section id="tab-users" class="hidden">
         <div class="card">
-          <h2>随机生成选手密码</h2>
-          <div class="form-row">
-            <div><label>生成数量</label><input type="number" id="g-count" value="10" min="1" max="100"></div>
-            <div><label>密码长度（6~15）</label><input type="number" id="g-len" value="8" min="6" max="15"></div>
-            <div><button class="btn" id="g-go">生成</button></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap">
+            <h2 style="margin-bottom:0">本场已报名选手</h2>
+            <button class="btn ghost sm" id="users-refresh">刷新</button>
           </div>
-          <div class="gen-list hidden" id="g-result"></div>
-          <div class="actions hidden" id="g-ops" style="margin-top:10px;justify-content:flex-start">
-            <button class="btn ghost sm" id="g-copy">复制全部密码</button>
-            <button class="btn ghost sm" id="g-download">下载 txt</button>
-          </div>
-        </div>
-        <div class="card">
-          <h2>选手列表</h2>
+          <p class="login-hint">选手使用邮箱验证码注册个人账户后，可在比赛开始前自主报名参赛；比赛开始后报名自动截止。</p>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>ID</th><th>密码</th><th>用户名</th><th>提交次数</th><th>操作</th></tr></thead>
+              <thead><tr><th>ID</th><th>用户名</th><th>报名性质</th><th>绑定邮箱</th><th>报名时间</th><th>提交次数</th><th>操作</th></tr></thead>
               <tbody id="users-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 注册账户（全站个人账户） -->
+      <section id="tab-accounts" class="hidden">
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap">
+            <h2 style="margin-bottom:0">全站注册账户</h2>
+            <span id="accounts-count" style="font-size:13px;color:var(--muted)"></span>
+          </div>
+          <div class="form-row" style="margin-bottom:14px">
+            <div class="grow-2">
+              <label>搜索账户</label>
+              <input type="text" id="acc-search" placeholder="输入邮箱或用户名搜索…">
+            </div>
+            <div>
+              <button class="btn" id="acc-search-btn">搜索</button>
+              <button class="btn ghost" id="acc-refresh" style="margin-left:6px">刷新</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>用户名</th><th>Rating</th><th>邮箱</th><th>状态</th><th>参赛场次</th><th>提交次数</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead>
+              <tbody id="accounts-body"></tbody>
             </table>
           </div>
         </div>
@@ -232,7 +269,7 @@
   <p class="footer-note">ACmath · 管理后台</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.6.5"></script>
-  <script src="js/admin.js?v=0.6.5"></script>
+  <script src="js/common.js?v=0.6.6"></script>
+  <script src="js/admin.js?v=0.6.6"></script>
 </body>
 </html>

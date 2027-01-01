@@ -14,6 +14,9 @@ importers:
       multer:
         specifier: ^2.0.1
         version: 2.5.0
+      nodemailer:
+        specifier: ^11.4.1
+        version: 11.4.1
       socket.io:
         specifier: ^4.8.1
         version: 4.8.4
@@ -246,6 +249,10 @@ packages:
   negotiator@0.6.5:
     resolution: {integrity: sha512-vW9jHoEh5h9LhFq1ty5UHkTKj41A4KXFxNhGt9NjLgftg+90zM0JztED16gRa9p+b/8R36ACwBTomlsQVgXnFQ==}
     engines: {node: '>= 0.6'}
+
+  nodemailer@11.4.1:
+    resolution: {integrity: sha512-Vfj6SpGMgdMBoWm9YD3Z90aNNc8Aln5fUYFeaBebKzcAsgTJ1oBqqW/QqtQOHVbBlyMkl+6W/1ms2B7tz7K+zg==}
+    engines: {node: '>=20.0.0'}
 
   object-assign@4.1.1:
     resolution: {integrity: sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==}
@@ -649,6 +656,8 @@ snapshots:
       type-is: 1.6.18
 
   negotiator@0.6.5: {}
+
+  nodemailer@11.4.1: {}
 
   object-assign@4.1.1: {}
 

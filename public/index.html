@@ -4,25 +4,57 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ACmath · 考研数学训练</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.5">
+  <link rel="stylesheet" href="css/style.css?v=0.6.6">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">AC<span>math</span></div>
     <div class="spacer"></div>
+    <div id="nav-auth" class="nav-auth"></div>
     <a class="btn-link" href="admin.html">管理员入口</a>
   </header>
 
   <main class="container">
-    <h1>选择比赛</h1>
-    <div id="contest-list" class="contest-list">
-      <div class="empty-tip">加载中…</div>
-    </div>
+    <nav class="tabs" id="home-tabs">
+      <button data-home-tab="contests" class="active">比赛列表</button>
+      <button data-home-tab="ratings">Rating 排行榜</button>
+    </nav>
+
+    <section id="home-tab-contests">
+      <div id="contest-list" class="contest-list">
+        <div class="empty-tip">加载中…</div>
+      </div>
+    </section>
+
+    <section id="home-tab-ratings" class="hidden">
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+          <h2 style="margin-bottom:0">全站 Rating 排行榜</h2>
+          <button type="button" class="btn ghost sm" id="rating-lb-refresh">刷新</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>排名</th>
+                <th>选手</th>
+                <th>当前 Rating</th>
+                <th>最高 Rating</th>
+                <th>Rated 场次</th>
+              </tr>
+            </thead>
+            <tbody id="rating-lb-body">
+              <tr><td colspan="5" style="text-align:center;color:var(--muted)">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
   <p class="footer-note">ACmath</p>
 
-  <script src="js/common.js?v=0.6.5"></script>
-  <script src="js/index.js?v=0.6.5"></script>
+  <script src="js/common.js?v=0.6.6"></script>
+  <script src="js/index.js?v=0.6.6"></script>
 </body>
 </html>

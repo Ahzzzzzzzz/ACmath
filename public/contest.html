@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>比赛 · ACmath</title>
-  <link rel="stylesheet" href="css/style.css?v=0.6.5">
+  <link rel="stylesheet" href="css/style.css?v=0.6.6">
 </head>
 <body>
   <header class="topbar">
@@ -14,7 +14,10 @@
     <div id="clock" class="clock">--:--:--</div>
     <div id="clock-label" class="sub"></div>
     <div id="who" class="who"></div>
-    <a class="btn-link" href="#" id="logout">退出</a>
+    <a class="btn-link hidden" href="profile.html" id="profile-link">个人主页</a>
+    <button type="button" class="btn-link btn-link-btn btn-link-accent hidden" id="login-btn">登录 / 注册</button>
+    <a class="btn-link" href="index.html" id="back-list">返回列表</a>
+    <a class="btn-link hidden" href="#" id="logout">退出</a>
   </header>
 
   <main class="container">
@@ -24,6 +27,7 @@
       <button data-tab="problems" class="active">题目</button>
       <button data-tab="records">提交记录</button>
       <button data-tab="board">排行榜</button>
+      <button data-tab="editorial" id="tab-btn-editorial" class="hidden">题解</button>
     </nav>
 
     <section id="tab-problems">
@@ -32,21 +36,7 @@
 
     <section id="tab-records" class="hidden">
       <div class="card">
-        <div class="public-export-box hidden" id="records-public-box">
-          <h2>赛后个人提交记录查询</h2>
-          <p class="login-hint">
-            比赛已结束，所有人均可直接浏览题目、终榜与他人提交。参赛选手输入本场密码即可登录查看个人在线提交记录与判题评语。
-          </p>
-          <div class="form-row">
-            <div class="grow-2">
-              <label>本场选手密码</label>
-              <input type="password" id="pub-login-pwd" placeholder="请输入你的选手密码" autocomplete="off">
-            </div>
-            <div>
-              <button class="btn" id="pub-login-records-btn">登录查看在线记录</button>
-            </div>
-          </div>
-        </div>
+        <div class="records-notice hidden" id="records-notice"></div>
         <div id="records-auth-box">
           <div class="records-head hidden" id="records-ended-bar">
             <span class="records-tip">比赛已结束，已解锁 AI / 管理员判题评语。</span>
@@ -64,12 +54,16 @@
     <section id="tab-board" class="hidden">
       <div class="card board-wrap" id="board"></div>
     </section>
+
+    <section id="tab-editorial" class="hidden">
+      <div class="card" id="editorial-box"></div>
+    </section>
   </main>
 
   <p class="footer-note">ACmath</p>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script src="js/common.js?v=0.6.5"></script>
-  <script src="js/contest.js?v=0.6.5"></script>
+  <script src="js/common.js?v=0.6.6"></script>
+  <script src="js/contest.js?v=0.6.6"></script>
 </body>
 </html>

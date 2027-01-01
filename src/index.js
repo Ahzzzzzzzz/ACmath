@@ -7,9 +7,11 @@ const multer = require('multer');
 const { Server } = require('socket.io');
 const config = require('./config');
 const db = require('./db');
-const { verify, resolveAdminAuth } = require('./auth');
+const { verify, resolveAccountAuth, resolveAdminAuth } = require('./auth');
+const { contestStatus } = require('./scoreboard');
 const authRoutes = require('./routes/auth');
 const contestantRoutes = require('./routes/contestant');
+const profileRoutes = require('./routes/profile');
 const adminRoutes = require('./routes/admin');
 
 const app = express();
@@ -30,12 +32,13 @@ app.use(express.static(path.join(config.root, 'public'), {
 
 app.use('/api', authRoutes);
 app.use('/api', contestantRoutes);
+app.use('/api', profileRoutes);
 app.use('/api/admin', adminRoutes);
 
 // 统一错误处理（含上传超限与张数超限）
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
-    const msg = err.code === 'LIMIT_FILE_SIZE' ? '单张图片超过 20MB 限制'
+    const msg = err.code === 'LIMIT_FILE_SIZE' ? '上传文件体积超出限制（单张图片 ≤ 20MB，题解 PDF ≤ 50MB）'
       : (err.code === 'LIMIT_UNEXPECTED_FILE' || err.code === 'LIMIT_FILE_COUNT')
         ? `单次最多上传 ${config.maxSubmissionImages} 张图片`
       : `上传失败：${err.code}`;
@@ -49,15 +52,30 @@ const server = http.createServer(app);
 const io = new Server(server);
 app.set('io', io);
 
-// Socket.IO 鉴权：选手进入自己比赛的房间，主/次管理员进入 admin 房间；校验单会话与次管理员有效性
+// Socket.IO 鉴权：
+// - 主/次管理员进入 admin 房间
+// - 个人账户校验单会话与禁用状态，进入 account:<id> 房间，并按需订阅 contest:<cid>
+// - 游客观战（无 token，带有效 contest_id）允许只读订阅 contest:<cid> 接收实时榜单
 io.use((socket, next) => {
-  const token = socket.handshake.auth && socket.handshake.auth.token;
+  const authObj = socket.handshake.auth || {};
+  const token = authObj.token;
+  const cid = parseInt(authObj.contest_id, 10) || null;
+  if (!token) {
+    if (cid) {
+      const c = db.prepare('SELECT id, start_time, end_time FROM contests WHERE id = ?').get(cid);
+      if (c) {
+        socket.data.auth = { role: 'guest', contest_id: c.id };
+        return next();
+      }
+    }
+    return next(new Error('unauthorized'));
+  }
   const payload = verify(token);
   if (!payload) return next(new Error('unauthorized'));
-  if (payload.role === 'user') {
-    const u = db.prepare('SELECT session_ver FROM users WHERE id = ?').get(payload.uid);
-    if (!u || payload.ver !== u.session_ver) return next(new Error('unauthorized'));
-    socket.data.auth = payload;
+  if (payload.role === 'account') {
+    const r = resolveAccountAuth(payload);
+    if (!r.ok) return next(new Error('unauthorized'));
+    socket.data.auth = { ...payload, role: 'account', aid: r.account.id, contest_id: cid };
     return next();
   }
   if (payload.role === 'admin') {
@@ -71,8 +89,14 @@ io.use((socket, next) => {
 
 io.on('connection', socket => {
   const auth = socket.data.auth;
-  if (auth.role === 'admin') socket.join('admin');
-  else if (auth.role === 'user' && auth.contest_id) socket.join(`contest:${auth.contest_id}`);
+  if (auth.role === 'admin') {
+    socket.join('admin');
+  } else if (auth.role === 'account') {
+    socket.join(`account:${auth.aid}`);
+    if (auth.contest_id) socket.join(`contest:${auth.contest_id}`);
+  } else if (auth.role === 'guest' && auth.contest_id) {
+    socket.join(`contest:${auth.contest_id}`);
+  }
 });
 
 server.listen(config.port, () => {

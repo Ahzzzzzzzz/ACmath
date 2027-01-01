@@ -1,9 +1,13 @@
 'use strict';
 
 const state = {
+  contestId: null,
   contest: null,
-  me: null,
-  publicView: false,   // 赛后公开浏览模式（无需密码登录）
+  account: null,       // 当前登录的个人账户 { id, email, username } | null
+  registered: false,   // 当前账户是否已报名本场比赛
+  registeredRated: null, // 当前账户在本场的报名性质（true=Rated, false=Unrated, null=未报名）
+  canSubmit: false,    // registered && status === 'running'
+  me: null,            // 已报名选手记录 { id, account_id, username, cooldown_remaining_ms } | null
   maxImages: 6,        // 单次提交允许上传的最大图片张数（由服务端配置下发）
   submitCooldownSec: 10, // 提交冷却间隔（秒，由服务端配置下发）
   cooldownUntil: 0,    // 客户端本地冷却截止时间戳（ms）
@@ -19,229 +23,268 @@ const state = {
 let offsetMs = 0; // clientNow - serverNow
 let lastBannerStatus = null;
 let reloadingStart = false;
-let askingUsername = null;
+let visibilityBound = false;
+let clockStarted = false;
 
-/* ================= 会话失效处理：被踢下线时带提示回登录页 ================= */
+/* ================= 会话失效处理 ================= */
 function sessionFail(err) {
   API.clearToken();
-  const msg = (err && err.message) || '';
-  if (msg.includes('其他设备')) storageSet('acmath_kick_msg', msg);
-  location.href = 'index.html';
+  const msg = (err && err.message) || '登录已失效，请重新登录';
+  toast(msg, false);
+  onAuthChanged(false);
 }
 
 /* ================= 初始化 ================= */
 (async function init() {
   const urlContestId = parseInt(new URLSearchParams(location.search).get('contest_id'), 10) || null;
-  const role = tokenRole();
+  if (!urlContestId) {
+    location.href = 'index.html';
+    return;
+  }
+  state.contestId = urlContestId;
+
   const fn = document.querySelector('.footer-note');
   if (fn) fn.textContent = `ACmath v${AC_VERSION}`;
 
-  const logoutEl = document.getElementById('logout');
-  logoutEl.addEventListener('click', e => {
-    e.preventDefault();
-    if (state.publicView) {
-      location.href = tokenRole() === 'user' ? 'index.html?browse=1' : 'index.html';
-      return;
-    }
+  // 清理旧版比赛密码 token
+  if (API.token() && tokenRole() !== 'account') {
     API.clearToken();
-    location.href = 'index.html';
-  });
-
-  // 公开浏览模式下，提交记录页内置的登录查看记录按钮
-  const pubPwdInput = document.getElementById('pub-login-pwd');
-  const pubLoginBtn = document.getElementById('pub-login-records-btn');
-  if (pubLoginBtn && pubPwdInput) {
-    const doPubLogin = async () => {
-      if (!state.contest || pubLoginBtn.disabled) return;
-      const pwd = pubPwdInput.value.trim();
-      if (!pwd) { toast('请输入你的选手密码', false); pubPwdInput.focus(); return; }
-      pubLoginBtn.disabled = true;
-      try {
-        const data = await API.post('/api/login', { contest_id: state.contest.id, password: pwd });
-        API.setToken(data.token);
-        storageSet('acmath_tab', 'records');
-        toast('登录成功，正在加载你的提交记录…');
-        location.href = `contest.html?contest_id=${state.contest.id}`;
-      } catch (err) {
-        toast((err && err.message) || '登录失败', false);
-        pubLoginBtn.disabled = false;
-        pubPwdInput.focus();
-      }
-    };
-    pubLoginBtn.addEventListener('click', doPubLogin);
-    pubPwdInput.addEventListener('keydown', e => { if (e.key === 'Enter') doPubLogin(); });
   }
 
-  let usePublic = false;
-  if (urlContestId) {
-    const canTryAuth = role === 'user' && tokenContestId() === urlContestId;
-    if (canTryAuth) {
-      try {
-        await loadContest();
-      } catch (err) {
-        if (err && err.status === 401) {
-          API.clearToken();
-          if (err.message && err.message.includes('其他设备')) toast(err.message, false);
-          usePublic = true;
-        } else {
-          document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
-          toast(err.message, false);
-          return;
-        }
-      }
-    } else {
-      usePublic = true;
-    }
-  } else {
-    if (!role) { location.href = 'index.html'; return; }
-    if (role === 'admin') { location.href = 'admin.html'; return; }
-    try {
-      await loadContest();
-    } catch (err) {
-      if (err.status === 401) { sessionFail(err); return; }
-      document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
-      toast(err.message, false);
+  const loginBtn = document.getElementById('login-btn');
+  if (loginBtn) {
+    loginBtn.addEventListener('click', () => {
+      openAuthModal({ initialTab: 'login', onSuccess: () => onAuthChanged(false) });
+    });
+  }
+
+  const logoutEl = document.getElementById('logout');
+  if (logoutEl) {
+    logoutEl.addEventListener('click', e => {
+      e.preventDefault();
+      API.clearToken();
+      toast('已退出登录');
+      onAuthChanged(false);
+    });
+  }
+
+  try {
+    await loadContest();
+  } catch (err) {
+    if (err && err.status === 404) {
+      storageSet('acmath_kick_msg', err.message || '比赛不存在');
+      location.href = 'index.html';
       return;
     }
+    document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc((err && err.message) || '请稍后重试')}</div>`;
+    toast((err && err.message) || '加载失败', false);
+    return;
   }
 
-  if (usePublic) {
+  // 若本地带了账户 token 但服务端未识别，说明已被踢下线/禁用/过期，拉一次 /api/auth/me 提示原因并清理
+  if (API.token() && !state.account) {
     try {
-      await loadPublicContest(urlContestId);
+      await API.get('/api/auth/me');
     } catch (err) {
-      if (err && (err.status === 403 || err.status === 404)) {
-        storageSet('acmath_kick_msg', err.message || '无法进入该比赛');
-        location.href = tokenRole() === 'user' ? 'index.html?browse=1' : 'index.html';
-        return;
+      API.clearToken();
+      if (err && err.message && (err.message.includes('其他设备') || err.message.includes('禁用'))) {
+        toast(err.message, false);
       }
-      document.getElementById('problems').innerHTML = `<div class="empty-tip">加载失败：${esc(err.message)}</div>`;
-      toast(err.message, false);
-      return;
     }
   }
 
-  if (!state.publicView) {
-    if (!state.me.username && statusOf(state.contest) !== 'ended') {
-      const ok = await ensureUsername();
-      if (!ok) return;
-    }
-    connectSocket();
-  }
+  connectSocket();
   bindTabs();
+  syncEditorialTabVisibility();
   activateTab(storedTab('problems'));
   startClock();
-  if (!state.publicView) await refreshMine();
+  if (state.registered) await refreshMine().catch(() => {});
   renderProblems();
   renderRecords();
+  renderEditorial();
   loadScoreboard();
 })();
 
+async function onAuthChanged(closeOpenModal = true) {
+  if (closeOpenModal) closeModal();
+  state.mine = [];
+  state.cooldownUntil = 0;
+  try {
+    await loadContest();
+  } catch (err) {
+    toast((err && err.message) || '刷新比赛状态失败', false);
+    return;
+  }
+  reconnectSocket();
+  if (state.registered) await refreshMine().catch(() => {});
+  renderProblems();
+  renderRecords();
+  renderEditorial();
+  loadScoreboard();
+}
+
 async function loadContest() {
-  const data = await API.get('/api/contest');
-  state.publicView = false;
+  const data = await API.get(`/api/contests/${encodeURIComponent(state.contestId)}`);
   state.contest = data.contest;
-  state.me = data.me;
+  state.account = data.account || null;
+  state.registered = Boolean(data.registered);
+  state.registeredRated = data.registered_rated != null ? Boolean(data.registered_rated) : null;
+  state.canSubmit = Boolean(data.can_submit);
+  state.me = data.me || null;
   state.maxImages = (data.contest && data.contest.max_images) || 6;
   if (data.contest && data.contest.submit_cooldown_sec != null) {
     state.submitCooldownSec = Number(data.contest.submit_cooldown_sec) || 0;
   }
   const remMs = (data.me && Number(data.me.cooldown_remaining_ms)) || 0;
   if (remMs > 0) state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + remMs);
-  state.problems = data.problems;
+  state.problems = data.problems || [];
   state.problemsLoaded = data.contest.status !== 'upcoming';
   if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
-  if (state.me && state.me.username) {
+  if (state.registered && state.me && state.me.username) {
     BoardFollow.ensureDefaultSelf(state.contest.id, state.me.username, state.me.id);
   }
-  document.getElementById('contest-name').textContent = state.contest.name;
-  document.getElementById('who').textContent = state.me.username ? `选手：${state.me.username}` : '';
-  document.getElementById('logout').textContent = '退出';
+  renderTopbar();
   renderBanner();
+  syncEditorialTabVisibility();
 }
 
-async function loadPublicContest(contestId) {
-  const data = await API.get(`/api/public/contests/${encodeURIComponent(contestId)}`);
-  state.publicView = true;
-  state.contest = data.contest;
-  state.me = null;
-  state.problems = data.problems;
-  state.problemsLoaded = true;
-  if (data.contest.server_time != null) offsetMs = Date.now() - data.contest.server_time;
-  document.getElementById('contest-name').textContent = state.contest.name;
-  document.getElementById('who').textContent = '赛后公开浏览';
-  document.getElementById('logout').textContent = '返回比赛列表';
-  renderBanner();
+function renderTopbar() {
+  document.getElementById('contest-name').textContent = state.contest ? state.contest.name : '…';
+  const whoEl = document.getElementById('who');
+  const profLink = document.getElementById('profile-link');
+  const loginBtn = document.getElementById('login-btn');
+  const logoutEl = document.getElementById('logout');
+  if (state.account) {
+    whoEl.textContent = state.registered
+      ? `选手：${state.account.username}`
+      : `账号：${state.account.username}（未报名）`;
+    if (profLink) profLink.classList.remove('hidden');
+    if (loginBtn) loginBtn.classList.add('hidden');
+    if (logoutEl) logoutEl.classList.remove('hidden');
+  } else {
+    whoEl.textContent = '游客观战';
+    if (profLink) profLink.classList.add('hidden');
+    if (loginBtn) loginBtn.classList.remove('hidden');
+    if (logoutEl) logoutEl.classList.add('hidden');
+  }
 }
 
-/* ================= 强制设置用户名（防止跳过/清除用户名后成为隐形选手） ================= */
-function ensureUsername() {
-  if (state.me && state.me.username) return Promise.resolve(true);
-  if (askingUsername) return askingUsername;
-  askingUsername = new Promise(resolve => {
-    const mask = openModal(`
-      <h2>设置用户名</h2>
-      <p style="color:var(--muted);font-size:13px">首次登录请先设置用户名后参赛（不超过 20 个字符，不与其他选手重复，设置后不可修改）。</p>
-      <label>用户名</label>
-      <input type="text" id="uname" placeholder="例如：ZhangSan" maxlength="20" autocomplete="off">
-      <div class="actions">
-        <button class="btn ghost" id="u-logout">退出登录</button>
-        <button class="btn" id="ok">确定</button>
-      </div>
-    `, { closable: false });
-    const input = mask.querySelector('#uname');
-    const ok = mask.querySelector('#ok');
-    mask.querySelector('#u-logout').addEventListener('click', () => {
-      askingUsername = null;
-      API.clearToken();
-      closeModal();
-      location.href = 'index.html';
-      resolve(false);
-    });
-    const submit = async () => {
-      ok.disabled = true;
-      try {
-        const res = await API.post('/api/username', { username: input.value });
-        state.me.username = res.username;
-        if (state.contest) {
-          BoardFollow.ensureDefaultSelf(state.contest.id, state.me.username, state.me.id);
+/* ================= 自主报名 / 切换模式 / 赛前取消报名 ================= */
+async function submitContestRegistration(isRated, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await API.post(`/api/contests/${state.contest.id}/register`, { is_rated: Boolean(isRated) });
+    toast(res && res.already
+      ? '您已报名本场比赛'
+      : `报名成功（${res && res.is_rated ? 'Rated' : 'Unrated'}）！开赛后即可提交作答`);
+    await onAuthChanged(false);
+  } catch (err) {
+    if (err && err.status === 401) { sessionFail(err); return; }
+    toast((err && err.message) || '报名失败', false);
+    if (btn) btn.disabled = false;
+    await loadContest().catch(() => {});
+  }
+}
+
+async function registerCurrentContest(btn) {
+  if (!state.contest) return;
+  const proceed = async () => {
+    if (state.contest.is_rated) {
+      openRegisterModeModal(state.contest, {
+        initialRated: true,
+        onConfirm: async isRated => {
+          await submitContestRegistration(isRated, null);
         }
-        document.getElementById('who').textContent = `选手：${state.me.username}`;
-        toast('用户名设置成功');
-        askingUsername = null;
-        closeModal();
-        resolve(true);
-      } catch (err) {
-        if (err && err.status === 401) {
-          askingUsername = null;
-          sessionFail(err);
-          resolve(false);
-          return;
+      });
+    } else {
+      await submitContestRegistration(false, btn);
+    }
+  };
+  if (!state.account) {
+    openAuthModal({
+      initialTab: 'login',
+      hint: `请先登录或注册个人账户，再报名参加「${state.contest.name}」`,
+      onSuccess: async () => {
+        await onAuthChanged(false);
+        if (!state.registered && statusOf(state.contest) === 'upcoming' && !state.contest.is_full) {
+          await proceed();
         }
-        toast((err && err.message) || '设置失败', false);
-        ok.disabled = false;
-        input.focus();
       }
-    };
-    ok.addEventListener('click', submit);
-    input.addEventListener('keydown', e => { if (e.key === 'Enter' && !ok.disabled) submit(); });
-    setTimeout(() => input.focus(), 50);
+    });
+    return;
+  }
+  await proceed();
+}
+
+function switchCurrentRegistrationMode() {
+  if (!state.contest || !state.contest.is_rated || !state.registered) return;
+  openRegisterModeModal(state.contest, {
+    initialRated: Boolean(state.registeredRated),
+    isEdit: true,
+    onConfirm: async isRated => {
+      await API.put(`/api/contests/${state.contest.id}/register`, { is_rated: isRated });
+      toast(`已切换为 ${isRated ? 'Rated' : 'Unrated'} 参赛模式`);
+      await onAuthChanged(false);
+    }
   });
-  return askingUsername;
+}
+
+async function unregisterCurrentContest(btn) {
+  if (!state.contest) return;
+  if (!confirm('确定取消本场比赛报名？赛前可随时重新报名。')) return;
+  if (btn) btn.disabled = true;
+  try {
+    await API.del(`/api/contests/${state.contest.id}/register`);
+    toast('已取消报名');
+    await onAuthChanged(false);
+  } catch (err) {
+    if (err && err.status === 401) { sessionFail(err); return; }
+    toast((err && err.message) || '取消报名失败', false);
+    if (btn) btn.disabled = false;
+    await loadContest().catch(() => {});
+  }
 }
 
 /* ================= 刷新后恢复上次所在标签页 ================= */
-const CONTEST_TABS = ['problems', 'records', 'board'];
+const CONTEST_TABS = ['problems', 'records', 'board', 'editorial'];
+function isContestEnded() {
+  return Boolean(state.contest && statusOf(state.contest) === 'ended');
+}
+function syncEditorialTabVisibility() {
+  const btn = document.getElementById('tab-btn-editorial');
+  const ended = isContestEnded();
+  if (btn) btn.classList.toggle('hidden', !ended);
+  if (!ended && state.tab === 'editorial') {
+    activateTab('problems');
+  }
+}
 function storedTab(def) {
   const t = storageGet('acmath_tab');
+  if (t === 'editorial' && !isContestEnded()) return def;
   return CONTEST_TABS.includes(t) ? t : def;
 }
 function activateTab(tab) {
+  if (tab === 'editorial' && !isContestEnded()) tab = 'problems';
   state.tab = tab;
   storageSet('acmath_tab', tab);
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.getElementById('tab-problems').classList.toggle('hidden', tab !== 'problems');
   document.getElementById('tab-records').classList.toggle('hidden', tab !== 'records');
   document.getElementById('tab-board').classList.toggle('hidden', tab !== 'board');
+  const edSec = document.getElementById('tab-editorial');
+  if (edSec) edSec.classList.toggle('hidden', tab !== 'editorial');
+  if (tab === 'editorial') {
+    renderEditorial();
+    if (isContestEnded()) {
+      const prevHas = Boolean(state.contest && state.contest.has_editorial);
+      const prevName = (state.contest && state.contest.editorial_name) || '';
+      loadContest().then(() => {
+        const nowHas = Boolean(state.contest && state.contest.has_editorial);
+        const nowName = (state.contest && state.contest.editorial_name) || '';
+        if (nowHas !== prevHas || nowName !== prevName) renderEditorial();
+      }).catch(() => {});
+    }
+  }
 }
 
 function bindTabs() {
@@ -259,25 +302,91 @@ function statusOfAt(c, now) {
 
 function renderBanner() {
   const el = document.getElementById('banner');
+  if (!el || !state.contest) return;
   const st = statusOf(state.contest);
   lastBannerStatus = st;
-  if (st === 'ended') {
-    if (state.publicView) {
-      el.innerHTML = `<div class="banner ended">比赛已结束，当前为赛后公开浏览模式，可查看题目、终榜，并在排行榜点击成绩格查看他人提交。</div>`;
+  state.canSubmit = Boolean(state.registered && st === 'running');
+
+  if (st === 'upcoming') {
+    const cnt = Number(state.contest.participant_count) || 0;
+    const maxP = state.contest.max_participants;
+    const isFull = Boolean(state.contest.is_full || (maxP != null && maxP > 0 && cnt >= maxP));
+    const quotaSuffix = maxP ? `（已报名 ${cnt} / ${maxP} 人）` : '';
+
+    if (state.account && state.registered) {
+      const modeLabel = state.contest.is_rated
+        ? `（${state.registeredRated ? 'Rated' : 'Unrated'}）`
+        : '（Unrated）';
+      el.innerHTML = `
+        <div class="banner upcoming banner-flex">
+          <span>比赛尚未开始，您已报名本场比赛${modeLabel}${quotaSuffix}，开赛后即可浏览题目并提交作答。</span>
+          <span class="banner-actions">
+            ${state.contest.is_rated ? `<button type="button" class="btn ghost sm" id="banner-switch-mode">切换 ${state.registeredRated ? 'Unrated' : 'Rated'}</button>` : ''}
+            <button type="button" class="btn ghost sm" id="banner-unreg">取消报名</button>
+          </span>
+        </div>`;
+      const swBtn = el.querySelector('#banner-switch-mode');
+      if (swBtn) swBtn.addEventListener('click', switchCurrentRegistrationMode);
+      el.querySelector('#banner-unreg').addEventListener('click', e => unregisterCurrentContest(e.currentTarget));
+    } else if (isFull) {
+      el.innerHTML = `
+        <div class="banner spectator banner-flex">
+          <span>比赛尚未开始，本场报名名额已满（${cnt} / ${maxP} 人），开赛后可进入观战浏览题目与实时排行榜。</span>
+          <span class="banner-actions">
+            <button type="button" class="btn sm" disabled>名额已满</button>
+          </span>
+        </div>`;
+    } else if (state.account) {
+      el.innerHTML = `
+        <div class="banner upcoming banner-flex">
+          <span>比赛尚未开始${quotaSuffix}，点击右侧按钮即可自主报名参赛（比赛开始后将停止报名）。</span>
+          <span class="banner-actions">
+            <button type="button" class="btn-cf-reg" id="banner-reg">报名 »</button>
+          </span>
+        </div>`;
+      el.querySelector('#banner-reg').addEventListener('click', e => registerCurrentContest(e.currentTarget));
     } else {
-      el.innerHTML = `<div class="banner ended">比赛已结束，可查看题目、判题评语，并在排行榜点击成绩格查看他人提交（无法继续提交）。</div>`;
+      el.innerHTML = `
+        <div class="banner upcoming banner-flex">
+          <span>比赛尚未开始${quotaSuffix}，登录或注册个人账户后即可自主报名参赛（比赛开始后将停止报名）。</span>
+          <span class="banner-actions">
+            <button type="button" class="btn-cf-reg" id="banner-login-reg">报名 »</button>
+          </span>
+        </div>`;
+      el.querySelector('#banner-login-reg').addEventListener('click', e => registerCurrentContest(e.currentTarget));
     }
     return;
   }
-  const map = {
-    upcoming: `比赛尚未开始，开始后可浏览题目并提交。`,
-    running: `比赛进行中，倒计时结束前可提交。`
-  };
-  el.innerHTML = `<div class="banner ${st}">${map[st] || ''}</div>`;
+
+  if (st === 'running') {
+    if (state.registered) {
+      el.innerHTML = `<div class="banner running">比赛进行中，倒计时结束前可提交作答。</div>`;
+    } else {
+      el.innerHTML = `
+        <div class="banner spectator banner-flex">
+          <span>比赛进行中（未报名 · 观战模式）：可自由浏览题目与实时排行榜，无法提交作答。</span>
+          ${!state.account ? '<span class="banner-actions"><button type="button" class="btn ghost sm" id="banner-login">登录账号</button></span>' : ''}
+        </div>`;
+      const bLogin = el.querySelector('#banner-login');
+      if (bLogin) {
+        bLogin.addEventListener('click', () => openAuthModal({ initialTab: 'login', onSuccess: () => onAuthChanged(false) }));
+      }
+    }
+    return;
+  }
+
+  const edHint = state.contest.has_editorial ? '、官方题解' : '';
+  if (state.registered) {
+    el.innerHTML = `<div class="banner ended">比赛已结束，可查看题目${edHint}、判题评语，并在排行榜点击成绩格查看他人提交（无法继续提交）。</div>`;
+  } else {
+    el.innerHTML = `<div class="banner ended">比赛已结束，可查看题目${edHint}、终榜，并在排行榜点击成绩格查看他人提交。</div>`;
+  }
 }
 
 /* ================= 倒计时（客户端按服务器时间校准） ================= */
 function startClock() {
+  if (clockStarted) return;
+  clockStarted = true;
   tick();
   setInterval(tick, 500);
 }
@@ -287,19 +396,14 @@ async function reloadOnStart() {
   renderProblems();
   try {
     await loadContest();
-    if (!state.me.username) {
-      reloadingStart = false;
-      const ok = await ensureUsername();
-      if (!ok) return;
-    }
     renderProblems();
+    renderRecords();
     if (state.problemsLoaded) {
       loadScoreboard();
       if (state.contest.status === 'running') toast('比赛已开始，题目已加载');
     }
     reloadingStart = false;
   } catch (err) {
-    if (err && err.status === 401) { sessionFail(err); return; }
     toast('自动加载题目失败，正在重试…', false);
     setTimeout(() => { reloadingStart = false; }, 2000);
   }
@@ -322,24 +426,32 @@ function tick() {
     label.textContent = '已结束';
   }
   const prevStatus = lastBannerStatus;
-  if (st !== lastBannerStatus) renderBanner();
-  if (!state.publicView) {
-    if (st === 'ended' && prevStatus && prevStatus !== 'ended') {
-      setTimeout(() => {
-        refreshMine().then(renderRecords).catch(() => {});
-        loadScoreboard();
-      }, 300);
-    }
-    if (st !== 'upcoming' && !state.problemsLoaded) reloadOnStart();
+  if (st !== lastBannerStatus) {
+    renderBanner();
+    syncEditorialTabVisibility();
   }
+  if (st === 'ended' && prevStatus && prevStatus !== 'ended') {
+    setTimeout(async () => {
+      await loadContest().catch(() => {});
+      if (state.registered) await refreshMine().catch(() => {});
+      renderRecords();
+      renderEditorial();
+      loadScoreboard();
+    }, 300);
+  }
+  if (st !== 'upcoming' && !state.problemsLoaded) reloadOnStart();
 }
 
 /* ================= 题目列表 ================= */
 async function refreshMine() {
+  if (!state.account || !state.registered) {
+    state.mine = [];
+    return;
+  }
   try {
-    state.mine = await API.get('/api/submissions/mine');
+    state.mine = await API.get(`/api/contests/${encodeURIComponent(state.contestId)}/submissions/mine`);
   } catch (err) {
-    if (err.status === 401) sessionFail(err);
+    if (err && err.status === 401) sessionFail(err);
     throw err;
   }
 }
@@ -355,6 +467,7 @@ function myProblemStatus(pid) {
 
 function renderProblems() {
   const el = document.getElementById('problems');
+  if (!state.contest) return;
   if (statusOf(state.contest) === 'upcoming') {
     el.innerHTML = '<div class="empty-tip">比赛尚未开始，题目将在开始后展示。</div>';
     return;
@@ -370,7 +483,7 @@ function renderProblems() {
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   el.innerHTML = state.problems.map(p => {
     let statusHtml = '';
-    if (!state.publicView) {
+    if (state.registered) {
       const st = myProblemStatus(p.id);
       const chip = st ? verdictChip(st) : '<span class="chip upcoming">未提交</span>';
       statusHtml = `<div class="status">${chip}</div>`;
@@ -391,14 +504,10 @@ function renderProblems() {
 /* ================= 题目弹窗与提交 ================= */
 function openProblem(pid) {
   const st = statusOf(state.contest);
-  if (!state.publicView && st !== 'ended' && (!state.me || !state.me.username)) {
-    ensureUsername().then(ok => { if (ok) loadScoreboard(); });
-    return;
-  }
   const p = state.problems.find(x => x.id === pid);
   if (!p) return;
-  const canSubmit = !state.publicView && st === 'running';
-  const readOnlyEnded = state.publicView || st === 'ended';
+  const canSubmit = Boolean(state.registered && st === 'running');
+  const readOnly = !canSubmit;
   const isImageType = p.type === 'proof' || p.type === 'blank';
   const maxImages = state.maxImages || 6;
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
@@ -407,35 +516,46 @@ function openProblem(pid) {
     : `请上传你的解答过程图片（最多 ${maxImages} 张，可按顺序上传多页）`;
 
   const hasDraft = Boolean(state.boardDrafts[p.id] && state.boardDrafts[p.id].strokes && state.boardDrafts[p.id].strokes.length);
-  const bodyHtml = readOnlyEnded
-    ? `${p.statement_image ? '' : '<p style="color:var(--muted);font-size:13px;margin:10px 0">本题未上传题面图片。</p>'}
-       <p style="color:var(--muted);font-size:13px;margin-top:8px">比赛已结束，当前仅供浏览题目。</p>`
-    : (isImageType
-      ? `<div id="submit-area">
-           <label>${typeHint}</label>
-           <div class="upload-actions">
-             <label class="btn upload-btn${canSubmit ? '' : ' disabled'}">
-               <span>选择图片 / 文件</span>
-               <input type="file" id="img-input" accept="image/*" multiple aria-label="选择图片或文件" ${canSubmit ? '' : 'disabled'}>
-             </label>
-             <label class="btn upload-btn upload-camera-btn${canSubmit ? '' : ' disabled'}">
-               <span>拍照上传</span>
-               <input type="file" id="camera-input" accept="image/*" capture="environment" aria-label="拍照上传" ${canSubmit ? '' : 'disabled'}>
-             </label>
-             <button type="button" class="btn upload-btn upload-draw-btn" id="draw-btn" ${canSubmit ? '' : 'disabled'}>${hasDraft ? '手写画板（有草稿）' : '手写画板'}</button>
-             <button type="button" class="btn upload-btn upload-paste-btn" id="paste-btn" ${canSubmit ? '' : 'disabled'}>粘贴图片</button>
-           </div>
-           <div class="upload-paste-box${canSubmit ? '' : ' disabled'}" id="paste-box" ${canSubmit ? 'contenteditable="true"' : ''} role="textbox" aria-label="粘贴或拖拽图片区域" data-placeholder="点击或长按此处粘贴图片（电脑可直接 Ctrl+V / Cmd+V，也支持拖拽多张图片）"></div>
-           <div class="upload-file-row">
-             <span class="upload-file-info" id="img-file-info">未选择图片（支持手写画板、相册/文件、粘贴或拖拽，最多 ${maxImages} 张，单张 ≤ 20MB）</span>
-             <button type="button" class="upload-clear hidden" id="img-clear">清空全部</button>
-           </div>
-           <div class="preview-grid hidden" id="preview-list"></div>
-         </div>`
-      : `<div id="submit-area">
-           <label>${typeHint}</label>
-           <input type="text" id="ans-input" placeholder="${typeHint}" maxlength="500">
-         </div>`);
+  let bodyHtml;
+  if (readOnly) {
+    const noStmtHtml = p.statement_image ? '' : '<p style="color:var(--muted);font-size:13px;margin:10px 0">本题未上传题面图片。</p>';
+    if (st === 'ended') {
+      bodyHtml = `${noStmtHtml}<p style="color:var(--muted);font-size:13px;margin-top:8px">比赛已结束，当前仅供浏览题目。</p>`;
+    } else if (st === 'running' && !state.registered) {
+      bodyHtml = `${noStmtHtml}<div class="spectator-box">您未报名本场比赛，当前处于观战模式，可自由查看题目与实时排行榜，无法提交作答。${!state.account ? '若您已使用个人账号报名，请先登录账号。' : ''}</div>`;
+    } else {
+      bodyHtml = `${noStmtHtml}<p style="color:var(--muted);font-size:13px;margin-top:8px">比赛尚未开始，暂不可提交。</p>`;
+    }
+  } else if (isImageType) {
+    bodyHtml = `
+      <div id="submit-area">
+        <label>${typeHint}</label>
+        <div class="upload-actions">
+          <label class="btn upload-btn">
+            <span>选择图片 / 文件</span>
+            <input type="file" id="img-input" accept="image/*" multiple aria-label="选择图片或文件">
+          </label>
+          <label class="btn upload-btn upload-camera-btn">
+            <span>拍照上传</span>
+            <input type="file" id="camera-input" accept="image/*" capture="environment" aria-label="拍照上传">
+          </label>
+          <button type="button" class="btn upload-btn upload-draw-btn" id="draw-btn">${hasDraft ? '手写画板（有草稿）' : '手写画板'}</button>
+          <button type="button" class="btn upload-btn upload-paste-btn" id="paste-btn">粘贴图片</button>
+        </div>
+        <div class="upload-paste-box" id="paste-box" contenteditable="true" role="textbox" aria-label="粘贴或拖拽图片区域" data-placeholder="点击或长按此处粘贴图片（电脑可直接 Ctrl+V / Cmd+V，也支持拖拽多张图片）"></div>
+        <div class="upload-file-row">
+          <span class="upload-file-info" id="img-file-info">未选择图片（支持手写画板、相册/文件、粘贴或拖拽，最多 ${maxImages} 张，单张 ≤ 20MB）</span>
+          <button type="button" class="upload-clear hidden" id="img-clear">清空全部</button>
+        </div>
+        <div class="preview-grid hidden" id="preview-list"></div>
+      </div>`;
+  } else {
+    bodyHtml = `
+      <div id="submit-area">
+        <label>${typeHint}</label>
+        <input type="text" id="ans-input" placeholder="${typeHint}" maxlength="500">
+      </div>`;
+  }
 
   let pendingItems = [];
   let itemSeq = 0;
@@ -470,16 +590,15 @@ function openProblem(pid) {
     ${bodyHtml}
     <div class="actions">
       <button class="btn ghost" id="close">关闭</button>
-      ${readOnlyEnded ? '' : `<button class="btn" id="submit" ${canSubmit ? '' : 'disabled'}>${canSubmit ? '提交' : '比赛未开始'}</button>`}
+      ${readOnly ? '' : '<button class="btn" id="submit">提交</button>'}
     </div>
   `, { onClose: cleanupResources });
 
-  // 题面图片（若管理员上传了；赛后公开可访问，无需带 token）
+  // 题面图片（开赛后与赛后公开可访问，无需 token）
   const stmtImg = mask.querySelector('#stmt-img');
   let statementResolvedUrl = '';
   if (p.statement_image) {
-    const rawUrl = `/api/files/statements/${encodeURIComponent(p.statement_image)}`;
-    statementResolvedUrl = readOnlyEnded ? rawUrl : tokenUrl(rawUrl);
+    statementResolvedUrl = `/api/files/statements/${encodeURIComponent(p.statement_image)}`;
     stmtImg.src = statementResolvedUrl;
     stmtImg.title = '点击放大查看题面';
     stmtImg.classList.remove('hidden');
@@ -489,7 +608,7 @@ function openProblem(pid) {
   }
 
   mask.querySelector('#close').addEventListener('click', closeModal);
-  if (readOnlyEnded) return;
+  if (readOnly) return;
 
   const submitBtn = mask.querySelector('#submit');
   const syncSubmitCooldownBtn = () => {
@@ -563,16 +682,14 @@ function openProblem(pid) {
       return true;
     } catch (err) {
       submitting = false;
-      if (err.status === 401) { closeModal(); sessionFail(err); return false; }
-      if (err.status === 429 && err.data && err.data.retry_after_ms > 0) {
+      if (err && err.status === 401) { closeModal(); sessionFail(err); return false; }
+      if (err && err.status === 429 && err.data && err.data.retry_after_ms > 0) {
         state.cooldownUntil = Date.now() + Number(err.data.retry_after_ms);
       }
-      toast(err.message, false);
-      if (err.status === 403 && err.message && err.message.includes('用户名')) {
-        state.me.username = null;
-        document.getElementById('who').textContent = '';
+      toast((err && err.message) || '提交失败', false);
+      if (err && err.status === 403) {
         closeModal();
-        ensureUsername().then(ok => { if (ok) loadScoreboard(); });
+        await onAuthChanged(false);
         return false;
       }
       syncSubmitCooldownBtn();
@@ -708,7 +825,6 @@ function openProblem(pid) {
         pendingItems.push(item);
         added++;
 
-        // 异步校验文件是否可正常解码为图片，避免无效文件进入待提交队列
         const probe = new Image();
         probe.onerror = () => {
           if (!pendingItems.some(x => x.id === id)) return;
@@ -753,7 +869,6 @@ function openProblem(pid) {
           return f;
         });
       }
-      // 兼容 iPad GoodNotes / Apple 备忘录 / 富文本剪贴板中的 base64 <img>
       const html = typeof cd.getData === 'function' ? cd.getData('text/html') : '';
       if (html) {
         const fromHtml = [];
@@ -786,7 +901,6 @@ function openProblem(pid) {
 
     const onFilePicked = input => {
       const list = input.files ? Array.from(input.files) : [];
-      // 清空 value，确保重复选择同一文件或连续重新拍照时仍能触发 change
       input.value = '';
       addFiles(list, '');
     };
@@ -795,7 +909,7 @@ function openProblem(pid) {
     if (cameraInput) cameraInput.addEventListener('change', () => onFilePicked(cameraInput));
     if (clearBtn) clearBtn.addEventListener('click', clearAll);
 
-    if (pasteBtn && canSubmit) {
+    if (pasteBtn) {
       pasteBtn.addEventListener('click', async () => {
         if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
           try {
@@ -810,11 +924,8 @@ function openProblem(pid) {
               pasteSeq++;
               files.push(makeImageFile(blob, `粘贴图片-${pasteSeq}.${ext}`, preferred));
             }
-            if (files.length) {
-              addFiles(files, '粘贴');
-            } else {
-              toast('剪贴板中没有图片', false);
-            }
+            if (files.length) addFiles(files, '粘贴');
+            else toast('剪贴板中没有图片', false);
             return;
           } catch (err) {
             if (err && err.name === 'NotAllowedError') {
@@ -822,7 +933,6 @@ function openProblem(pid) {
               toast('请直接按 Ctrl+V / Cmd+V，或长按下方粘贴区选择「粘贴」', false);
               return;
             }
-            // 其他环境限制时回退到聚焦粘贴框引导
           }
         }
         if (pasteBox) pasteBox.focus();
@@ -830,7 +940,7 @@ function openProblem(pid) {
       });
     }
 
-    if (pasteBox && canSubmit) {
+    if (pasteBox) {
       pasteBox.addEventListener('input', () => {
         if (pasteBox.textContent || pasteBox.childNodes.length) pasteBox.innerHTML = '';
       });
@@ -847,7 +957,7 @@ function openProblem(pid) {
       });
     }
 
-    if (drawBtn && canSubmit) {
+    if (drawBtn) {
       drawBtn.addEventListener('click', async () => {
         if (pendingItems.length >= maxImages) {
           toast(`单次最多上传 ${maxImages} 张图片，请先移除部分图片后再手写`, false);
@@ -881,24 +991,28 @@ function openProblem(pid) {
       });
     }
 
-    if (canSubmit) {
-      onDocPaste = e => {
-        if (!document.body.contains(mask)) { cleanupResources(); return; }
-        if (document.querySelector('.crop-mask') || document.querySelector('.draw-mask')) return;
-        const inPasteBox = !!(pasteBox && (e.target === pasteBox || pasteBox.contains(e.target)));
-        if (!inPasteBox && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-        const images = extractClipboardImages(e.clipboardData);
-        if (images.length) {
-          e.preventDefault();
-          addFiles(images, '粘贴');
-          if (pasteBox) pasteBox.innerHTML = '';
-        } else if (inPasteBox) {
-          e.preventDefault();
-          toast('剪贴板中没有图片', false);
-          if (pasteBox) pasteBox.innerHTML = '';
-        }
-      };
-      document.addEventListener('paste', onDocPaste);
+    onDocPaste = e => {
+      if (!document.body.contains(mask)) { cleanupResources(); return; }
+      if (document.querySelector('.crop-mask') || document.querySelector('.draw-mask')) return;
+      const inPasteBox = !!(pasteBox && (e.target === pasteBox || pasteBox.contains(e.target)));
+      if (!inPasteBox && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      const images = extractClipboardImages(e.clipboardData);
+      if (images.length) {
+        e.preventDefault();
+        addFiles(images, '粘贴');
+        if (pasteBox) pasteBox.innerHTML = '';
+      } else if (inPasteBox) {
+        e.preventDefault();
+        toast('剪贴板中没有图片', false);
+        if (pasteBox) pasteBox.innerHTML = '';
+      }
+    };
+    document.addEventListener('paste', onDocPaste);
+  } else {
+    const ansInput = mask.querySelector('#ans-input');
+    if (ansInput) {
+      ansInput.addEventListener('keydown', e => { if (e.key === 'Enter') doSubmit(); });
+      setTimeout(() => ansInput.focus(), 50);
     }
   }
 
@@ -907,18 +1021,42 @@ function openProblem(pid) {
 
 /* ================= 提交记录（赛时隐藏判题理由；赛后自动解锁评语） ================= */
 function renderRecords() {
-  const pubBox = document.getElementById('records-public-box');
+  const noticeEl = document.getElementById('records-notice');
   const authBox = document.getElementById('records-auth-box');
-  if (state.publicView) {
-    if (pubBox) pubBox.classList.remove('hidden');
+  const ended = !!(state.contest && statusOf(state.contest) === 'ended');
+
+  if (!state.account) {
+    if (noticeEl) {
+      noticeEl.innerHTML = `
+        <p>登录后可查看你已报名比赛的个人提交记录${ended ? '与赛后判题评语' : ''}。</p>
+        ${ended ? '<p style="font-size:13px;margin-top:4px">如需查看他人提交，请直接切换至「排行榜」标签点击成绩格。</p>' : ''}
+        <button type="button" class="btn" id="records-login-btn">登录 / 注册</button>
+      `;
+      noticeEl.classList.remove('hidden');
+      noticeEl.querySelector('#records-login-btn').addEventListener('click', () => {
+        openAuthModal({ initialTab: 'login', onSuccess: () => onAuthChanged(false) });
+      });
+    }
     if (authBox) authBox.classList.add('hidden');
     return;
   }
-  if (pubBox) pubBox.classList.add('hidden');
+
+  if (!state.registered) {
+    if (noticeEl) {
+      noticeEl.innerHTML = `
+        <p>您未报名本场比赛，暂无个人提交记录。</p>
+        ${ended ? '<p style="font-size:13px;margin-top:4px">可切换至「排行榜」标签点击成绩格查看他人提交。</p>' : ''}
+      `;
+      noticeEl.classList.remove('hidden');
+    }
+    if (authBox) authBox.classList.add('hidden');
+    return;
+  }
+
+  if (noticeEl) noticeEl.classList.add('hidden');
   if (authBox) authBox.classList.remove('hidden');
 
   const body = document.getElementById('records-body');
-  const ended = !!(state.contest && statusOf(state.contest) === 'ended');
   const endedBar = document.getElementById('records-ended-bar');
   if (endedBar) endedBar.classList.toggle('hidden', !ended);
   const headRow = document.getElementById('records-head-row');
@@ -952,14 +1090,10 @@ function renderRecords() {
 /* ================= 排行榜（ICPC 风格） ================= */
 async function loadScoreboard() {
   try {
-    const url = state.publicView
-      ? `/api/public/contests/${encodeURIComponent(state.contest.id)}/scoreboard`
-      : '/api/scoreboard';
-    state.scoreboard = await API.get(url);
+    state.scoreboard = await API.get(`/api/contests/${encodeURIComponent(state.contestId)}/scoreboard`);
     renderBoard();
   } catch (err) {
-    if (!state.publicView && err.status === 401) { sessionFail(err); return; }
-    document.getElementById('board').innerHTML = `<div class="empty-tip">排行榜加载失败：${esc(err.message)}</div>`;
+    document.getElementById('board').innerHTML = `<div class="empty-tip">排行榜加载失败：${esc((err && err.message) || '请稍后重试')}</div>`;
   }
 }
 
@@ -967,15 +1101,17 @@ function renderBoard() {
   const sb = state.scoreboard;
   const el = document.getElementById('board');
   if (!sb || !sb.rows.length) {
-    el.innerHTML = '<div class="empty-tip">暂无选手数据（选手设置用户名后出现在榜单）。</div>';
+    el.innerHTML = '<div class="empty-tip">暂无已报名选手数据。</div>';
     return;
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const cStatus = (sb.contest && sb.contest.status) || statusOf(state.contest);
   const contestId = (sb.contest && sb.contest.id) || (state.contest && state.contest.id);
+  const isRated = Boolean(sb.contest && sb.contest.is_rated);
+  const ratingApplied = Boolean(sb.contest && sb.contest.rating_applied);
   const canInspectSubs = cStatus === 'ended';
   const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
-    : cStatus === 'upcoming' ? '未开始'
+    : cStatus === 'upcoming' ? '未开始 · 预期排名'
     : '已结束 · 终榜';
   const totalAc = sb.problems.reduce((s, p) => s + (p.acCount || 0), 0);
   const totalSub = sb.problems.reduce((s, p) => s + (p.subCount || 0), 0);
@@ -995,6 +1131,7 @@ function renderBoard() {
     <div class="board-head">
       <div class="board-stats">
         <span class="board-live ${esc(cStatus)}"><span class="dot"></span>${statusText}</span>
+        ${ratedBadge(isRated, ratingApplied)}
         <span class="board-stat">选手 <b>${userCount}</b></span>
         <span class="board-stat">通过 <b>${totalAc}</b></span>
         <span class="board-stat">提交 <b>${totalSub}</b></span>
@@ -1005,7 +1142,7 @@ function renderBoard() {
         <span class="leg"><i class="sw wa">-</i>未通过</span>
         <span class="leg"><i class="sw pend">…</i>Pending...</span>
         ${canInspectSubs ? '<button class="btn ghost sm" id="board-all-subs">查看全部提交</button>' : ''}
-        ${state.publicView ? '<button class="btn ghost sm" id="pub-board-refresh">刷新</button>' : ''}
+        <button class="btn ghost sm" id="board-refresh">刷新</button>
       </div>
     </div>
     <div class="board-follow-bar">
@@ -1022,7 +1159,6 @@ function renderBoard() {
       ` : ''}
     </div>`;
 
-  // ICPC 现代风格：排名 | 选手 | 解题 | 罚时 | A B C D ...（含通过率进度条与汇总行）
   const probHeaders = sb.problems.map(p => {
     const ac = p.acCount || 0;
     const sub = p.subCount || 0;
@@ -1042,6 +1178,8 @@ function renderBoard() {
       <tr>
         <th class="col-rank">排名</th>
         <th class="name">选手</th>
+        <th class="col-exp" title="按赛前 Rating 从高到低排序的预期排名">预期</th>
+        ${ratingApplied ? '<th class="col-rchg">Rating 变化</th>' : ''}
         <th class="col-solved">解题</th>
         <th class="col-penalty">罚时</th>
         ${probHeaders}
@@ -1091,10 +1229,28 @@ function renderBoard() {
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
     const userClickable = canInspectSubs && (r.totalSubs == null || r.totalSubs > 0);
+    const tier = ratingTierInfo(r.rating, r.ratedContests);
+    const nameHtml = r.accountId
+      ? `<a class="name-text rt-${esc(tier.key)} clickable" href="profile.html?id=${encodeURIComponent(r.accountId)}" title="查看 ${esc(r.username)} 的个人主页">${esc(r.username)}</a>`
+      : (userClickable
+        ? `<span class="name-text rt-${esc(tier.key)} clickable" data-sub-user="${r.userId}" role="button" tabindex="0">${esc(r.username)}</span>`
+        : `<span class="name-text rt-${esc(tier.key)}">${esc(r.username)}</span>`);
+    const isUnratedInRated = isRated && !r.isRatedEntry;
+    const expRank = isUnratedInRated
+      ? '<span style="color:var(--muted);font-size:11.5px;font-weight:600">Unrated</span>'
+      : (r.expectedRank != null ? `#${r.expectedRank}` : '—');
+    const expTip = isUnratedInRated
+      ? '该选手本场选择 Unrated 参赛，不参与 Rating 预期排名与结算'
+      : `预期排名 #${r.expectedRank || '—'} · 赛前 Rating ${r.preRating != null ? r.preRating : 0}（期望名次 ${r.expectedSeed || '—'}）`;
+    const rchgTd = ratingApplied
+      ? `<td class="rchg">${r.ratingChange ? `${fmtRatingDelta(r.ratingChange.delta)}<div class="rchg-sub">${r.ratingChange.oldRating}→${r.ratingChange.newRating}</div>` : (isUnratedInRated ? '<span style="color:var(--muted);font-size:11.5px">Unrated</span>' : '<span style="color:var(--muted)">—</span>')}</td>`
+      : '';
     return `
       <tr class="${trCls}">
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span>${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
+        <td class="name" title="${esc(r.username)}${r.accountId ? ' · 点击进入个人主页' : (userClickable ? ' · 点击查看该选手全部提交' : '')}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button>${nameHtml}${isMe ? '<span class="me-tag">我</span>' : ''}</span></td>
+        <td class="exp-rank" title="${esc(expTip)}">${expRank}</td>
+        ${rchgTd}
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -1105,6 +1261,8 @@ function renderBoard() {
     <tfoot>
       <tr>
         <td class="foot-label" colspan="2">汇总统计</td>
+        <td>—</td>
+        ${ratingApplied ? '<td>已结算</td>' : ''}
         <td><span class="foot-ac">${totalAc}</span></td>
         <td class="foot-sep">${totalSub} 次</td>
         ${sb.problems.map(p => {
@@ -1117,14 +1275,13 @@ function renderBoard() {
     </tfoot>` : '';
 
   el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
-  const pubRefresh = el.querySelector('#pub-board-refresh');
-  if (pubRefresh) pubRefresh.addEventListener('click', loadScoreboard);
+  const refreshBtn = el.querySelector('#board-refresh');
+  if (refreshBtn) refreshBtn.addEventListener('click', loadScoreboard);
   const allSubsBtn = el.querySelector('#board-all-subs');
   if (allSubsBtn) {
     allSubsBtn.addEventListener('click', () => openBoardSubmissionsModal({ contest: state.contest, scoreboard: sb }));
   }
 
-  // 关注功能事件绑定（输入名字关注 / 点击小星标快速关注与取消 / 标签取消 / 清空）
   const followInput = el.querySelector('#board-follow-input');
   const followAddBtn = el.querySelector('#board-follow-add');
   if (followInput && preserveInput) {
@@ -1200,40 +1357,121 @@ function renderBoard() {
   }
 }
 
+/* ================= 赛后题解 PDF ================= */
+function renderEditorial() {
+  const el = document.getElementById('editorial-box');
+  if (!el) return;
+  if (!state.contest || !isContestEnded()) {
+    el.dataset.renderedKey = '';
+    el.innerHTML = '<div class="empty-tip">比赛结束后开放查看官方题解。</div>';
+    return;
+  }
+  if (state.tab !== 'editorial') return;
+  if (!state.contest.has_editorial) {
+    el.dataset.renderedKey = 'empty';
+    el.innerHTML = '<div class="empty-tip">管理员暂未上传本场比赛的 PDF 题解，请稍后再来查看。</div>';
+    return;
+  }
+  const pdfName = state.contest.editorial_name || '官方题解.pdf';
+  const renderKey = `pdf:${state.contest.id}:${pdfName}`;
+  if (el.dataset.renderedKey === renderKey && el.querySelector('.editorial-frame')) {
+    return;
+  }
+  el.dataset.renderedKey = renderKey;
+  const pdfUrl = `/api/contests/${encodeURIComponent(state.contest.id)}/editorial`;
+  const dlUrl = `${pdfUrl}?download=1`;
+  el.innerHTML = `
+    <div class="editorial-bar">
+      <div class="editorial-name">
+        <span class="chip editorial">PDF 题解</span>
+        <b title="${esc(pdfName)}">${esc(pdfName)}</b>
+      </div>
+      <div class="editorial-ops">
+        <a class="btn ghost sm" href="${pdfUrl}" target="_blank" rel="noopener">新窗口阅读 PDF</a>
+        <a class="btn sm" href="${dlUrl}" download="${esc(pdfName)}">下载 PDF</a>
+      </div>
+    </div>
+    <div class="editorial-mobile-tip">提示：如手机或平板端内置预览仅显示首页，请点击上方「新窗口阅读 PDF」或「下载 PDF」完整翻页查看。</div>
+    <div class="editorial-frame-wrap">
+      <iframe class="editorial-frame" src="${pdfUrl}" title="${esc(pdfName)}"></iframe>
+    </div>`;
+}
+
 /* ================= 实时通信与移动端切后台恢复同步 ================= */
+async function syncAfterWake() {
+  try {
+    await loadContest();
+    if (state.registered) await refreshMine();
+    renderProblems();
+    renderRecords();
+    renderEditorial();
+    await loadScoreboard();
+  } catch { /* 忽略临时网络错误 */ }
+}
+
+function reconnectSocket() {
+  if (state.socket) {
+    try { state.socket.close(); } catch { /* 忽略 */ }
+    state.socket = null;
+  }
+  connectSocket();
+}
+
 function connectSocket() {
-  const socket = io({ auth: { token: API.token() } });
+  const socket = io({
+    auth: {
+      token: API.token() || '',
+      contest_id: state.contestId
+    }
+  });
   state.socket = socket;
   let hasConnectedOnce = false;
-  let lastHiddenAt = 0;
-
-  const syncAfterWake = async () => {
-    try {
-      await refreshMine();
-      renderProblems();
-      renderRecords();
-      await loadScoreboard();
-    } catch { /* 会话失效时 refreshMine 会跳转 */ }
-  };
 
   socket.on('connect', () => {
     if (hasConnectedOnce) syncAfterWake();
     hasConnectedOnce = true;
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      lastHiddenAt = Date.now();
-    } else if (document.visibilityState === 'visible' && lastHiddenAt && Date.now() - lastHiddenAt > 5000) {
-      lastHiddenAt = 0;
-      syncAfterWake();
-    }
+
+  if (!visibilityBound) {
+    visibilityBound = true;
+    let lastHiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible' && lastHiddenAt && Date.now() - lastHiddenAt > 5000) {
+        lastHiddenAt = 0;
+        syncAfterWake();
+      }
+    });
+  }
+
+  socket.on('account-kicked', data => {
+    API.clearToken();
+    toast((data && data.reason) || '该账号已在其他设备登录，请重新登录', false);
+    onAuthChanged(false);
   });
+
   socket.on('scoreboard', sb => {
+    if (!sb || !sb.contest || sb.contest.id !== state.contestId) return;
     state.scoreboard = sb;
-    if (sb && sb.contest && state.contest && sb.contest.id === state.contest.id) {
+    if (state.contest) {
       state.contest.name = sb.contest.name;
       state.contest.start_time = sb.contest.start_time;
       state.contest.end_time = sb.contest.end_time;
+      if (sb.contest.max_participants !== undefined) {
+        state.contest.max_participants = sb.contest.max_participants;
+      }
+      if (sb.contest.is_rated !== undefined) {
+        state.contest.is_rated = Boolean(sb.contest.is_rated);
+      }
+      if (sb.contest.rating_applied !== undefined) {
+        state.contest.rating_applied = Boolean(sb.contest.rating_applied);
+      }
+      if (Array.isArray(sb.rows)) {
+        state.contest.participant_count = sb.rows.length;
+      }
+      const maxP = state.contest.max_participants;
+      state.contest.is_full = Boolean(maxP != null && maxP > 0 && state.contest.participant_count >= maxP);
       if (sb.contest.server_time != null) offsetMs = Date.now() - sb.contest.server_time;
       document.getElementById('contest-name').textContent = state.contest.name;
       if (sb.contest.status === 'upcoming' && state.problemsLoaded) {
@@ -1242,23 +1480,31 @@ function connectSocket() {
         renderProblems();
       }
       tick();
+      if (statusOf(state.contest) === 'upcoming') renderBanner();
     }
     renderBoard();
   });
-  socket.on('judged', async () => {
+
+  socket.on('judged', async ev => {
+    if (!state.registered) return;
+    if (ev && ev.contest_id && ev.contest_id !== state.contestId) return;
     try {
       await refreshMine();
       renderProblems();
       renderRecords();
       if (!state.scoreboard) await loadScoreboard();
-    } catch { /* 会话已失效时 refreshMine 会跳转 */ }
+    } catch { /* 会话已失效时 refreshMine 会处理 */ }
   });
-  socket.on('submitted', async () => {
+
+  socket.on('submitted', async ev => {
+    if (!state.registered) return;
+    if (ev && ev.contest_id && ev.contest_id !== state.contestId) return;
     try {
       await refreshMine();
       renderProblems();
       renderRecords();
-    } catch { /* 会话已失效时 refreshMine 会跳转 */ }
+    } catch { /* 会话已失效时 refreshMine 会处理 */ }
   });
+
   socket.on('disconnect', () => { /* 网络断开 */ });
 }

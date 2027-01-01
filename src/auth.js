@@ -52,6 +52,63 @@ function findSubAdminByPassword(pwd) {
   return matched;
 }
 
+// 密码哈希（Node 内置 scrypt + 随机盐，无需原生依赖）
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(plain || ''), salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+
+function verifyPassword(plain, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hex] = parts;
+  try {
+    const derived = crypto.scryptSync(String(plain || ''), salt, 64);
+    const expect = Buffer.from(hex, 'hex');
+    return derived.length === expect.length && crypto.timingSafeEqual(derived, expect);
+  } catch {
+    return false;
+  }
+}
+
+// 校验并解析个人账户身份（单会话校验 + 禁用校验）
+function resolveAccountAuth(payload) {
+  if (!payload || payload.role !== 'account') return { ok: false, error: '未登录或登录已过期' };
+  const aid = parseInt(payload.aid, 10);
+  if (!aid) return { ok: false, error: '登录凭证无效' };
+  const acct = db.prepare('SELECT id, email, username, session_ver, disabled, created_at FROM accounts WHERE id = ?').get(aid);
+  if (!acct) return { ok: false, error: '账号不存在' };
+  if (acct.disabled) return { ok: false, error: '该账号已被管理员禁用' };
+  if (payload.ver !== acct.session_ver) return { ok: false, error: '该账号已在其他设备登录，请重新登录' };
+  return { ok: true, account: acct };
+}
+
+// 个人账户必选鉴权：注入 req.account 与 req.auth
+function requireAccount(req, res, next) {
+  const payload = readToken(req);
+  if (!payload || payload.role !== 'account') return res.status(401).json({ error: '请先登录个人账号' });
+  const r = resolveAccountAuth(payload);
+  if (!r.ok) return res.status(401).json({ error: r.error });
+  req.auth = payload;
+  req.account = r.account;
+  next();
+}
+
+// 个人账户可选鉴权：已登录则注入 req.account，未登录或过期则按游客放行（req.account = null）
+function optionalAccount(req, res, next) {
+  req.account = null;
+  const payload = readToken(req);
+  if (payload && payload.role === 'account') {
+    const r = resolveAccountAuth(payload);
+    if (r.ok) {
+      req.auth = payload;
+      req.account = r.account;
+    }
+  }
+  next();
+}
+
 // 校验并解析管理员身份（主管理员 / 次管理员）；次管理员密码被删除后立即失效
 function resolveAdminAuth(payload) {
   if (!payload || payload.role !== 'admin') return null;
@@ -78,16 +135,15 @@ function requireUser(req, res, next) {
   next();
 }
 
-// 文件等接口：选手（校验所属）或有效管理员（主/次）均可访问
-function requireAnyUser(req, res, next) {
+// 文件等接口：个人账户或有效管理员（主/次）均可访问
+function requireAccountOrAdmin(req, res, next) {
   const payload = readToken(req);
   if (!payload) return res.status(401).json({ error: '未登录' });
-  if (payload.role === 'user') {
-    const user = db.prepare('SELECT id, username, contest_id, session_ver FROM users WHERE id = ?').get(payload.uid);
-    if (!user) return res.status(401).json({ error: '账号不存在' });
-    if (payload.ver !== user.session_ver) return res.status(401).json({ error: '该账号已在其他设备登录，请重新登录' });
+  if (payload.role === 'account') {
+    const r = resolveAccountAuth(payload);
+    if (!r.ok) return res.status(401).json({ error: r.error });
     req.auth = payload;
-    req.user = user;
+    req.account = r.account;
     return next();
   }
   if (payload.role === 'admin') {
@@ -98,6 +154,9 @@ function requireAnyUser(req, res, next) {
   }
   return res.status(401).json({ error: '登录凭证无效' });
 }
+
+// 保留兼容别名
+const requireAnyUser = requireAccountOrAdmin;
 
 function requireAdmin(req, res, next) {
   const payload = readToken(req);
@@ -149,17 +208,48 @@ function loginRateLimit(req, res, next) {
 function loginFailed(req) { if (req._rateRec) req._rateRec.count++; }
 function loginSucceeded(req) { if (req._rateRec) req._rateRec.count = 0; }
 
+// ---- 邮件验证码发送 IP 限速：同一 IP 每小时最多发送 30 封 ----
+const MAIL_IP_WINDOW_MS = 60 * 60 * 1000;
+const MAIL_IP_MAX = 30;
+const mailIpAttempts = new Map();
+
+function emailSendRateLimit(req, res, next) {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  if (mailIpAttempts.size > 500) {
+    for (const [k, v] of mailIpAttempts) if (v.resetAt < now) mailIpAttempts.delete(k);
+  }
+  let rec = mailIpAttempts.get(ip);
+  if (!rec || rec.resetAt < now) {
+    rec = { count: 0, resetAt: now + MAIL_IP_WINDOW_MS };
+    mailIpAttempts.set(ip, rec);
+  }
+  if (rec.count >= MAIL_IP_MAX) {
+    return res.status(429).json({ error: '当前网络发送验证码次数过多，请稍后再试' });
+  }
+  rec.count++;
+  next();
+}
+
 module.exports = {
   sign,
   verify,
+  readToken,
+  hashPassword,
+  verifyPassword,
   checkAdminPassword,
   findSubAdminByPassword,
+  resolveAccountAuth,
   resolveAdminAuth,
+  requireAccount,
+  optionalAccount,
+  requireAccountOrAdmin,
   requireUser,
   requireAnyUser,
   requireAdmin,
   requirePrimaryAdmin,
   loginRateLimit,
   loginFailed,
-  loginSucceeded
+  loginSucceeded,
+  emailSendRateLimit
 };

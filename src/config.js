@@ -11,7 +11,8 @@ const UPLOAD_DIR = process.env.ACMATH_UPLOAD_DIR ? path.resolve(process.env.ACMA
 const STATEMENT_DIR = path.join(UPLOAD_DIR, 'statements');
 const ANSWER_DIR = path.join(UPLOAD_DIR, 'answers');
 const SUBMISSION_DIR = path.join(UPLOAD_DIR, 'submissions');
-for (const dir of [DATA_DIR, STATEMENT_DIR, ANSWER_DIR, SUBMISSION_DIR]) fs.mkdirSync(dir, { recursive: true });
+const EDITORIAL_DIR = path.join(UPLOAD_DIR, 'editorials');
+for (const dir of [DATA_DIR, STATEMENT_DIR, ANSWER_DIR, SUBMISSION_DIR, EDITORIAL_DIR]) fs.mkdirSync(dir, { recursive: true });
 
 // 会话签名密钥：持久化保存，服务重启后登录状态不失效
 const SECRET_FILE = path.join(DATA_DIR, 'secret.key');
@@ -43,6 +44,29 @@ const submitCooldownSec = Number.isFinite(parsedCooldownSec)
   ? Math.min(Math.max(parsedCooldownSec, 0), 600)
   : 10;
 
+const rawMailCooldownSec = process.env.MAIL_CODE_COOLDOWN_SEC;
+const parsedMailCooldownSec = rawMailCooldownSec !== undefined && rawMailCooldownSec !== ''
+  ? Number(rawMailCooldownSec)
+  : 60;
+const mailCodeCooldownSec = Number.isFinite(parsedMailCooldownSec)
+  ? Math.min(Math.max(parsedMailCooldownSec, 0), 600)
+  : 60;
+
+const smtpUser = (process.env.SMTP_USER || '').trim();
+function inferSmtpHost(user) {
+  const low = String(user || '').toLowerCase();
+  if (low.endsWith('@qq.com') || low.endsWith('@foxmail.com')) return 'smtp.qq.com';
+  if (low.endsWith('@163.com')) return 'smtp.163.com';
+  if (low.endsWith('@126.com')) return 'smtp.126.com';
+  if (low.endsWith('@gmail.com')) return 'smtp.gmail.com';
+  return '';
+}
+const smtpHost = (process.env.SMTP_HOST || '').trim() || inferSmtpHost(smtpUser);
+const smtpPort = parseInt(process.env.SMTP_PORT || '465', 10) || 465;
+const smtpSecure = process.env.SMTP_SECURE != null && process.env.SMTP_SECURE !== ''
+  ? !['false', '0', 'no'].includes(String(process.env.SMTP_SECURE).trim().toLowerCase())
+  : smtpPort === 465;
+
 module.exports = {
   root: ROOT,
   port: parseInt(process.env.PORT || '3000', 10),
@@ -53,10 +77,23 @@ module.exports = {
   statementDir: STATEMENT_DIR,
   answerDir: ANSWER_DIR,
   submissionDir: SUBMISSION_DIR,
+  editorialDir: EDITORIAL_DIR,
   dbFile: path.join(DATA_DIR, 'acmath.db'),
   maxSubmissionImages: Math.min(Math.max(parseInt(process.env.MAX_SUBMISSION_IMAGES || '6', 10) || 6, 1), 12),
   submitCooldownSec,
   submitCooldownMs: Math.round(submitCooldownSec * 1000),
+  mail: {
+    mode: (process.env.SMTP_MODE || 'auto').trim().toLowerCase(), // auto | smtp | mock
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpSecure,
+    user: smtpUser,
+    pass: (process.env.SMTP_PASS || '').trim(),
+    from: (process.env.SMTP_FROM || '').trim() || smtpUser,
+    codeTtlMs: 10 * 60 * 1000,
+    codeCooldownSec: mailCodeCooldownSec,
+    codeCooldownMs: Math.round(mailCodeCooldownSec * 1000)
+  },
   ai: {
     textProvider: (process.env.AI_TEXT_PROVIDER || 'auto').toLowerCase(),
     blankProvider: (process.env.AI_BLANK_PROVIDER || 'auto').toLowerCase(),

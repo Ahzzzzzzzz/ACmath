@@ -4,13 +4,13 @@ const A = {
   contests: [],
   problems: [],
   users: [],
+  accounts: [],
   subAdmins: [],
   subAdminGenList: [],
   scoreboard: null,
   publicUrl: null,
   socket: null,
   tab: 'contests',
-  genList: [],
   tabsBound: false,
   adminType: null,      // 'primary' | 'sub'
   isPrimary: false,
@@ -230,7 +230,7 @@ async function loadContests(silent) {
 }
 
 /* ================= 刷新后恢复上次所在标签页与所选比赛 ================= */
-const BASE_ADMIN_TABS = ['contests', 'problems', 'users', 'board', 'judge', 'exceptions'];
+const BASE_ADMIN_TABS = ['contests', 'problems', 'users', 'accounts', 'board', 'judge', 'exceptions'];
 function availableTabs() {
   return A.isPrimary ? [...BASE_ADMIN_TABS, 'subadmins'] : BASE_ADMIN_TABS;
 }
@@ -260,6 +260,7 @@ async function renderAll() {
   await renderContests();
   await renderProblems();
   await renderUsers();
+  await renderAccounts();
   await renderBoard();
   await renderJudge();
   await renderExceptions();
@@ -270,6 +271,7 @@ function renderTab() {
   if (A.tab === 'contests') renderContests();
   if (A.tab === 'problems') renderProblems();
   if (A.tab === 'users') renderUsers();
+  if (A.tab === 'accounts') renderAccounts();
   if (A.tab === 'board') renderBoard();
   if (A.tab === 'judge') renderJudge();
   if (A.tab === 'exceptions') renderExceptions();
@@ -277,25 +279,62 @@ function renderTab() {
 }
 
 /* ================= 比赛管理 ================= */
+const cLimitModeEl = document.getElementById('c-limit-mode');
+const cMaxWrapEl = document.getElementById('c-max-wrap');
+if (cLimitModeEl && cMaxWrapEl) {
+  cLimitModeEl.addEventListener('change', () => {
+    const limited = cLimitModeEl.value === 'limited';
+    cMaxWrapEl.classList.toggle('hidden', !limited);
+    if (limited) {
+      const inp = document.getElementById('c-max');
+      if (inp && !inp.value) inp.value = '50';
+      if (inp) inp.focus();
+    }
+  });
+}
+
 async function renderContests() {
   const body = document.getElementById('contests-body');
   if (!A.contests.length) {
-    body.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted)">暂无比赛，先创建一个吧</td></tr>';
+    body.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted)">暂无比赛，先创建一个吧</td></tr>';
     return;
   }
-  body.innerHTML = A.contests.map(c => `
+  body.innerHTML = A.contests.map(c => {
+    const cnt = Number(c.participant_count) || 0;
+    const maxP = c.max_participants;
+    const isFull = maxP != null && maxP > 0 && cnt >= maxP;
+    const quotaHtml = maxP
+      ? `${cnt} / ${maxP}${isFull ? ' <span class="chip full">已满</span>' : ''}`
+      : `${cnt} / <span style="color:var(--muted)">不限</span>`;
+    const edHtml = c.has_editorial
+      ? `<span class="chip editorial" title="${esc(c.editorial_name || '已上传题解 PDF')}">已上传</span>`
+      : '<span style="color:var(--muted);font-size:12px">未上传</span>';
+    const canSettle = c.status === 'ended' && c.is_rated && !c.rating_applied;
+    const canUnsettle = Boolean(c.rating_applied);
+    return `
     <tr>
       <td>${c.id}</td>
       <td>${esc(c.name)}</td>
+      <td>${c.author ? esc(c.author) : '<span style="color:var(--muted)">—</span>'}</td>
       <td>${statusChip(c.status)}</td>
+      <td>${ratedBadge(c.is_rated, c.rating_applied)}</td>
+      <td>${quotaHtml}</td>
+      <td>${edHtml}</td>
       <td>${fmtDate(c.start_time)}</td>
       <td>${fmtDate(c.end_time)}</td>
       <td>
         <button class="btn ghost sm" data-edit="${c.id}">编辑</button>
+        <button class="btn ghost sm" data-editorial="${c.id}">题解</button>
+        ${canSettle ? `<button class="btn green sm" data-settle="${c.id}">一键结算 Rating</button>` : ''}
+        ${canUnsettle ? `<button class="btn gray sm" data-unsettle="${c.id}">撤销结算</button>` : ''}
         ${A.isPrimary ? `<button class="btn red sm" data-del="${c.id}">删除</button>` : ''}
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
   body.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => openEditContest(parseInt(b.dataset.edit, 10))));
+  body.querySelectorAll('[data-editorial]').forEach(b => b.addEventListener('click', () => openEditorialModal(parseInt(b.dataset.editorial, 10))));
+  body.querySelectorAll('[data-settle]').forEach(b => b.addEventListener('click', () => settleContestRating(parseInt(b.dataset.settle, 10), b)));
+  body.querySelectorAll('[data-unsettle]').forEach(b => b.addEventListener('click', () => unsettleContestRating(parseInt(b.dataset.unsettle, 10), b)));
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
     if (!confirm('删除比赛将同时删除其题目、选手与提交记录，确定？')) return;
     try {
@@ -306,18 +345,164 @@ async function renderContests() {
   }));
 }
 
+async function settleContestRating(cid, btn) {
+  const c = A.contests.find(x => x.id === cid);
+  const name = c ? c.name : `#${cid}`;
+  const cnt = c ? (Number(c.participant_count) || 0) : 0;
+  if (!confirm(`确定一键结算「${name}」所有报名选手（共 ${cnt} 人）的 Rating？\n结算后将根据最终排名与预期排名更新每位选手的个人主页 Rating 与历史曲线。`)) return;
+  if (btn) btn.disabled = true;
+  const fmtSigned = n => (n > 0 ? `+${n}` : String(n));
+  try {
+    const res = await API.apost(`/api/admin/contests/${cid}/settle-rating`, {});
+    toast(`已按本场实际 ${res.count} 人结算 Rating（最高 ${fmtSigned(res.max_gain)}，最低 ${fmtSigned(res.max_drop)}）`);
+    await loadContests();
+    await renderAccounts();
+  } catch (err) {
+    if (err && err.status === 400 && err.data && err.data.pending_count > 0) {
+      if (confirm(`${err.message}\n\n是否仍要忽略未判提交并强制结算本场 Rating？`)) {
+        try {
+          const res2 = await API.apost(`/api/admin/contests/${cid}/settle-rating`, { force: true });
+          toast(`已按本场实际 ${res2.count} 人强制结算 Rating（最高 ${fmtSigned(res2.max_gain)}，最低 ${fmtSigned(res2.max_drop)}）`);
+          await loadContests();
+          await renderAccounts();
+          return;
+        } catch (err2) {
+          handleErr(err2);
+        }
+      }
+    } else {
+      handleErr(err);
+    }
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function unsettleContestRating(cid, btn) {
+  const c = A.contests.find(x => x.id === cid);
+  const name = c ? c.name : `#${cid}`;
+  if (!confirm(`确定撤销「${name}」的 Rating 结算？\n所有参赛选手的 Rating 将回退到本场赛前数值，之后可修改判题并重新结算。`)) return;
+  if (btn) btn.disabled = true;
+  try {
+    await API.adel(`/api/admin/contests/${cid}/settle-rating`);
+    toast('已撤销本场 Rating 结算');
+    await loadContests();
+    await renderAccounts();
+  } catch (err) {
+    handleErr(err);
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openEditorialModal(id) {
+  const c = A.contests.find(x => x.id === id);
+  if (!c) return;
+  const previewUrl = c.has_editorial ? tokenUrlAdmin(`/api/contests/${c.id}/editorial`) : '';
+  const mask = openModal(`
+    <h2>题解管理 · ${esc(c.name)}</h2>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:12px">
+      上传 PDF 格式的官方题解（上限 50MB）。管理员可随时上传或替换；选手仅在<b>比赛结束后</b>可见并在「题解」页面观看或下载。
+    </p>
+    ${c.has_editorial ? `
+      <div class="editorial-admin-cur">
+        <div class="editorial-admin-file">当前题解：<b>${esc(c.editorial_name || 'editorial.pdf')}</b></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          <a class="btn ghost sm" href="${previewUrl}" target="_blank" rel="noopener">在线预览 PDF</a>
+          <button type="button" class="btn red sm" id="ed-del">删除当前题解</button>
+        </div>
+      </div>
+    ` : '<p style="color:var(--muted);font-size:13px;margin-bottom:10px">当前尚未上传题解 PDF。</p>'}
+    <label for="ed-file">${c.has_editorial ? '替换题解 PDF' : '选择题解 PDF'}</label>
+    <input type="file" id="ed-file" accept="application/pdf,.pdf">
+    <div class="actions">
+      <button type="button" class="btn ghost" id="ed-close">关闭</button>
+      <button type="button" class="btn" id="ed-upload">${c.has_editorial ? '替换上传' : '上传题解'}</button>
+    </div>
+  `);
+
+  mask.querySelector('#ed-close').addEventListener('click', closeModal);
+  const delBtn = mask.querySelector('#ed-del');
+  if (delBtn) {
+    delBtn.addEventListener('click', async () => {
+      if (!confirm('确定删除当前比赛的题解 PDF？')) return;
+      delBtn.disabled = true;
+      try {
+        await API.adel(`/api/admin/contests/${c.id}/editorial`);
+        toast('已删除题解 PDF');
+        closeModal();
+        await loadContests();
+      } catch (err) {
+        handleErr(err);
+        delBtn.disabled = false;
+      }
+    });
+  }
+
+  const upBtn = mask.querySelector('#ed-upload');
+  const fileInp = mask.querySelector('#ed-file');
+  upBtn.addEventListener('click', async () => {
+    const file = fileInp.files && fileInp.files[0];
+    if (!file) { toast('请先选择 PDF 文件', false); return; }
+    if (file.type && file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) {
+      toast('仅支持 PDF 格式文件', false);
+      return;
+    }
+    if (file.size > 50 * 1024 * 1024) {
+      toast('题解 PDF 不能超过 50MB', false);
+      return;
+    }
+    upBtn.disabled = true;
+    upBtn.textContent = '上传中…';
+    try {
+      const form = new FormData();
+      form.append('editorial', file, file.name || 'editorial.pdf');
+      await API.apost(`/api/admin/contests/${c.id}/editorial`, form, true);
+      toast('题解 PDF 上传成功');
+      closeModal();
+      await loadContests();
+    } catch (err) {
+      handleErr(err);
+      upBtn.disabled = false;
+      upBtn.textContent = c.has_editorial ? '替换上传' : '上传题解';
+    }
+  });
+}
+
 function openEditContest(id) {
   const c = A.contests.find(x => x.id === id);
+  const hasLimit = c.max_participants != null && c.max_participants > 0;
   const mask = openModal(`
     <h2>编辑比赛 #${c.id}</h2>
     <label>比赛名称</label><input type="text" id="e-name" value="${esc(c.name)}">
+    <label>出题人（可选）</label><input type="text" id="e-author" maxlength="80" value="${esc(c.author || '')}">
     <label>开始时间</label><input type="datetime-local" id="e-start" value="${datetimeLocal(c.start_time)}">
     <label>结束时间</label><input type="datetime-local" id="e-end" value="${datetimeLocal(c.end_time)}">
+    <label>计分性质${c.rating_applied ? '（已结算 Rating，如需修改请先撤销结算）' : ''}</label>
+    <select id="e-rated" ${c.rating_applied ? 'disabled' : ''}>
+      <option value="0" ${c.is_rated ? '' : 'selected'}>Unrated（不计 Rating）</option>
+      <option value="1" ${c.is_rated ? 'selected' : ''}>Rated（计入 Rating）</option>
+    </select>
+    <label>报名人数限制</label>
+    <select id="e-limit-mode">
+      <option value="unlimited" ${hasLimit ? '' : 'selected'}>不限人数</option>
+      <option value="limited" ${hasLimit ? 'selected' : ''}>限制人数</option>
+    </select>
+    <div id="e-max-wrap" class="${hasLimit ? '' : 'hidden'}">
+      <label>人数上限（1 ~ 100000）</label>
+      <input type="number" id="e-max" min="1" max="100000" inputmode="numeric" value="${hasLimit ? c.max_participants : 50}" placeholder="如：50">
+    </div>
     <div class="actions">
       <button class="btn ghost" id="cancel">取消</button>
       <button class="btn" id="save">保存</button>
     </div>
   `);
+  const eMode = mask.querySelector('#e-limit-mode');
+  const eMaxWrap = mask.querySelector('#e-max-wrap');
+  const eMaxInp = mask.querySelector('#e-max');
+  eMode.addEventListener('change', () => {
+    const limited = eMode.value === 'limited';
+    eMaxWrap.classList.toggle('hidden', !limited);
+    if (limited && !eMaxInp.value) eMaxInp.value = '50';
+  });
   mask.querySelector('#cancel').addEventListener('click', closeModal);
   mask.querySelector('#save').addEventListener('click', async () => {
     try {
@@ -327,11 +512,26 @@ function openEditContest(id) {
         toast('请选择有效的起止时间', false);
         return;
       }
+      let maxParticipants = null;
+      if (eMode.value === 'limited') {
+        const raw = eMaxInp.value.trim();
+        if (!/^\d+$/.test(raw) || parseInt(raw, 10) < 1 || parseInt(raw, 10) > 100000) {
+          toast('请输入 1 ~ 100000 的有效人数上限', false);
+          eMaxInp.focus();
+          return;
+        }
+        maxParticipants = parseInt(raw, 10);
+      }
       const body = {
         name: mask.querySelector('#e-name').value,
+        author: mask.querySelector('#e-author').value,
         start_time: startMs,
-        end_time: endMs
+        end_time: endMs,
+        max_participants: maxParticipants
       };
+      if (!c.rating_applied) {
+        body.is_rated = mask.querySelector('#e-rated').value === '1';
+      }
       await API.aput('/api/admin/contests/' + id, body);
       toast('已保存');
       closeModal();
@@ -342,13 +542,30 @@ function openEditContest(id) {
 
 document.getElementById('c-create').addEventListener('click', async () => {
   const name = document.getElementById('c-name').value;
+  const author = (document.getElementById('c-author') && document.getElementById('c-author').value) || '';
   const s = new Date(document.getElementById('c-start').value).getTime();
   const e = new Date(document.getElementById('c-end').value).getTime();
+  const isRated = document.getElementById('c-rated') && document.getElementById('c-rated').value === '1';
   if (!name || !s || !e) { toast('请填写名称与起止时间', false); return; }
+  let maxParticipants = null;
+  if (cLimitModeEl && cLimitModeEl.value === 'limited') {
+    const raw = (document.getElementById('c-max').value || '').trim();
+    if (!/^\d+$/.test(raw) || parseInt(raw, 10) < 1 || parseInt(raw, 10) > 100000) {
+      toast('请输入 1 ~ 100000 的有效人数上限', false);
+      document.getElementById('c-max').focus();
+      return;
+    }
+    maxParticipants = parseInt(raw, 10);
+  }
   try {
-    await API.apost('/api/admin/contests', { name, start_time: s, end_time: e });
+    await API.apost('/api/admin/contests', { name, author, start_time: s, end_time: e, max_participants: maxParticipants, is_rated: isRated });
     toast('比赛已创建');
     document.getElementById('c-name').value = '';
+    if (document.getElementById('c-author')) document.getElementById('c-author').value = '';
+    if (cLimitModeEl) {
+      cLimitModeEl.value = 'unlimited';
+      if (cMaxWrapEl) cMaxWrapEl.classList.add('hidden');
+    }
     await loadContests();
   } catch (err) { handleErr(err); }
 });
@@ -604,73 +821,146 @@ document.getElementById('p-create').addEventListener('click', async () => {
   } catch (err) { handleErr(err); }
 });
 
-/* ================= 选手管理 ================= */
+/* ================= 本场选手（已报名名单） ================= */
 async function renderUsers() {
   const cid = currentContestId();
   const body = document.getElementById('users-body');
-  if (!cid) { body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted)">请先选择比赛</td></tr>'; return; }
+  if (!cid) { body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted)">请先选择比赛</td></tr>'; return; }
   try {
     A.users = await API.aget('/api/admin/users?contest_id=' + cid);
   } catch (err) { handleErr(err); return; }
   if (!A.users.length) {
-    body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted)">暂无选手，先生成密码吧</td></tr>';
+    body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted)">暂无报名选手</td></tr>';
     return;
   }
   body.innerHTML = A.users.map(u => `
     <tr>
       <td>${u.id}</td>
-      <td style="font-family:Consolas,monospace">${esc(u.password)}</td>
-      <td>${esc(u.username || '（未设置）')}</td>
+      <td>${esc(u.username || '（未设置）')}${u.account_disabled ? ' <span class="chip disabled-acct">已禁用</span>' : ''}</td>
+      <td>${u.is_rated ? '<span class="chip rated">Rated</span>' : '<span class="chip unrated">Unrated</span>'}</td>
+      <td>${u.email ? esc(u.email) : '<span style="color:var(--muted)">历史选手</span>'}</td>
+      <td>${u.created_at ? fmtDate(u.created_at) : '<span style="color:var(--muted)">—</span>'}</td>
       <td>${u.sub_count}</td>
       <td>
-        ${u.username ? `<button class="btn ghost sm" data-clear="${u.id}">清除用户名</button>` : ''}
-        <button class="btn red sm" data-del="${u.id}">删除</button>
+        <button class="btn red sm" data-del="${u.id}">移除报名</button>
       </td>
     </tr>`).join('');
-  body.querySelectorAll('[data-clear]').forEach(b => b.addEventListener('click', async () => {
-    if (!confirm('清除用户名后该选手需重新登录并设置用户名，确定？')) return;
-    try {
-      await API.apost('/api/admin/users/' + b.dataset.clear + '/clear-username');
-      toast('已清除');
-      await renderUsers();
-    } catch (err) { handleErr(err); }
-  }));
   body.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', async () => {
-    if (!confirm('删除选手将同时删除其所有提交，确定？')) return;
+    if (!confirm('移除该选手本场报名将同时删除其在本场比赛的所有提交，确定？')) return;
     try {
       await API.adel('/api/admin/users/' + b.dataset.del);
-      toast('已删除');
+      toast('已移除报名');
       await renderUsers();
+      await renderBoard();
     } catch (err) { handleErr(err); }
   }));
 }
 
-document.getElementById('g-go').addEventListener('click', async () => {
-  const cid = currentContestId();
-  if (!cid) { toast('请先选择比赛', false); return; }
-  const count = parseInt(document.getElementById('g-count').value, 10) || 10;
-  const length = parseInt(document.getElementById('g-len').value, 10) || 8;
+document.getElementById('users-refresh').addEventListener('click', renderUsers);
+
+/* ================= 全站注册账户管理 ================= */
+async function renderAccounts() {
+  const body = document.getElementById('accounts-body');
+  const countEl = document.getElementById('accounts-count');
+  if (!body) return;
+  const searchEl = document.getElementById('acc-search');
+  const q = searchEl ? searchEl.value.trim() : '';
   try {
-    const data = await API.apost('/api/admin/users/generate', { contest_id: cid, count, length });
-    A.genList = data.created;
-    if (!A.genList.length) { toast('生成失败：数量过多或冲突', false); return; }
-    document.getElementById('g-result').classList.remove('hidden');
-    document.getElementById('g-result').textContent = A.genList.join('　');
-    document.getElementById('g-ops').classList.remove('hidden');
-    toast(`已生成 ${A.genList.length} 个密码，请及时发放给选手`);
-    await renderUsers();
-  } catch (err) { handleErr(err); }
-});
+    const qs = q ? ('?q=' + encodeURIComponent(q)) : '';
+    A.accounts = await API.aget('/api/admin/accounts' + qs);
+  } catch (err) { handleErr(err); return; }
+  if (countEl) countEl.textContent = `共 ${A.accounts.length} 个账户`;
+  if (!A.accounts.length) {
+    body.innerHTML = `<tr><td colspan="10" style="text-align:center;color:var(--muted)">${q ? '未找到匹配的注册账户' : '暂无注册账户'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = A.accounts.map(a => {
+    const tier = ratingTierInfo(a.rating, a.rated_contests);
+    return `
+    <tr>
+      <td>${a.id}</td>
+      <td><a class="rt-${esc(tier.key)}" style="font-weight:700" href="profile.html?id=${a.id}" target="_blank">${esc(a.username)}</a></td>
+      <td>${ratingPill(a.rating, a.rated_contests, a.id)}</td>
+      <td style="font-family:Consolas,monospace;font-size:13px">${esc(a.email)}</td>
+      <td>${a.disabled ? '<span class="chip disabled-acct">已禁用</span>' : '<span class="chip AC">正常</span>'}</td>
+      <td>${a.contest_count || 0}${a.rated_contests ? `（${a.rated_contests} Rated）` : ''}</td>
+      <td>${a.sub_count || 0}</td>
+      <td>${a.created_at ? fmtDate(a.created_at) : '—'}</td>
+      <td>${a.last_login_at ? fmtDate(a.last_login_at) : '<span style="color:var(--muted)">—</span>'}</td>
+      <td>
+        <button class="btn ghost sm" data-acc-rename="${a.id}">改名</button>
+        <button class="btn ${a.disabled ? 'green' : 'gray'} sm" data-acc-toggle="${a.id}">${a.disabled ? '启用' : '禁用'}</button>
+        <button class="btn red sm" data-acc-del="${a.id}">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
 
-document.getElementById('g-copy').addEventListener('click', async () => {
-  const ok = await copyText(A.genList.join('\n'));
-  toast(ok ? '已复制到剪贴板' : '复制失败，请长按上方密码手动复制', ok);
-});
+  body.querySelectorAll('[data-acc-rename]').forEach(b => b.addEventListener('click', () => {
+    const acct = A.accounts.find(x => String(x.id) === b.dataset.accRename);
+    if (acct) openRenameAccountModal(acct);
+  }));
+  body.querySelectorAll('[data-acc-toggle]').forEach(b => b.addEventListener('click', async () => {
+    const acct = A.accounts.find(x => String(x.id) === b.dataset.accToggle);
+    if (!acct) return;
+    const nextDisabled = !acct.disabled;
+    if (nextDisabled && !confirm(`禁用账户「${acct.username}」后，该用户将被立即强制退出且无法登录，确定禁用？`)) return;
+    try {
+      await API.aput('/api/admin/accounts/' + acct.id, { disabled: nextDisabled });
+      toast(nextDisabled ? '已禁用该账户' : '已重新启用该账户');
+      await renderAccounts();
+      await renderUsers();
+    } catch (err) { handleErr(err); }
+  }));
+  body.querySelectorAll('[data-acc-del]').forEach(b => b.addEventListener('click', async () => {
+    const acct = A.accounts.find(x => String(x.id) === b.dataset.accDel);
+    if (!acct) return;
+    if (!confirm(`删除账户「${acct.username}（${acct.email}）」将同时删除其所有报名记录与提交记录（不可恢复），确定删除？`)) return;
+    try {
+      await API.adel('/api/admin/accounts/' + acct.id);
+      toast('已删除账户');
+      await renderAccounts();
+      await renderUsers();
+      await renderBoard();
+    } catch (err) { handleErr(err); }
+  }));
+}
 
-document.getElementById('g-download').addEventListener('click', () => {
-  const blob = new Blob([A.genList.join('\r\n')], { type: 'text/plain;charset=utf-8' });
-  downloadBlob(blob, '选手密码.txt');
-});
+function openRenameAccountModal(acct) {
+  const mask = openModal(`
+    <h2>修改用户名 · #${acct.id}</h2>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:8px">邮箱：${esc(acct.email)}（修改后将同步更新所有已报名比赛的排行榜显示名）</p>
+    <label for="acc-new-name">新用户名</label>
+    <input type="text" id="acc-new-name" value="${esc(acct.username)}" maxlength="20" autocomplete="off">
+    <div class="actions">
+      <button type="button" class="btn ghost" id="cancel">取消</button>
+      <button type="button" class="btn" id="save">保存</button>
+    </div>
+  `);
+  const input = mask.querySelector('#acc-new-name');
+  const saveBtn = mask.querySelector('#save');
+  mask.querySelector('#cancel').addEventListener('click', closeModal);
+  const submit = async () => {
+    saveBtn.disabled = true;
+    try {
+      await API.aput('/api/admin/accounts/' + acct.id, { username: input.value });
+      toast('用户名已修改');
+      closeModal();
+      await renderAccounts();
+      await renderUsers();
+      await renderBoard();
+    } catch (err) {
+      handleErr(err);
+      saveBtn.disabled = false;
+    }
+  };
+  saveBtn.addEventListener('click', submit);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter' && !saveBtn.disabled) submit(); });
+  setTimeout(() => { input.focus(); input.select(); }, 40);
+}
+
+document.getElementById('acc-search-btn').addEventListener('click', renderAccounts);
+document.getElementById('acc-refresh').addEventListener('click', renderAccounts);
+document.getElementById('acc-search').addEventListener('keydown', e => { if (e.key === 'Enter') renderAccounts(); });
 
 /* ================= 实时榜单 ================= */
 async function renderBoard() {
@@ -692,14 +982,17 @@ function renderAdminBoardView() {
   const sb = A.scoreboard;
   if (!el) return;
   if (!sb || !sb.rows.length) {
-    el.innerHTML = '<div class="empty-tip">暂无选手数据（选手设置用户名后出现在榜单）。</div>';
+    el.innerHTML = '<div class="empty-tip">暂无已报名选手数据。</div>';
     return;
   }
   const typeName = { choice: '选择题', blank: '填空题', proof: '大题' };
   const cStatus = (sb.contest && sb.contest.status) || 'running';
   const contestId = (sb.contest && sb.contest.id) || currentContestId();
+  const isRated = Boolean(sb.contest && sb.contest.is_rated);
+  const ratingApplied = Boolean(sb.contest && sb.contest.rating_applied);
+  const canSettleBoard = cStatus === 'ended' && isRated && !ratingApplied;
   const statusText = cStatus === 'running' ? '进行中 · 实时榜单'
-    : cStatus === 'upcoming' ? '未开始'
+    : cStatus === 'upcoming' ? '未开始 · 预期排名'
     : '已结束 · 终榜';
   const totalAc = sb.problems.reduce((s, p) => s + (p.acCount || 0), 0);
   const totalSub = sb.problems.reduce((s, p) => s + (p.subCount || 0), 0);
@@ -717,6 +1010,7 @@ function renderAdminBoardView() {
     <div class="board-head">
       <div class="board-stats">
         <span class="board-live ${esc(cStatus)}"><span class="dot"></span>${statusText}</span>
+        ${ratedBadge(isRated, ratingApplied)}
         <span class="board-stat">选手 <b>${userCount}</b></span>
         <span class="board-stat">通过 <b>${totalAc}</b></span>
         <span class="board-stat">提交 <b>${totalSub}</b></span>
@@ -726,6 +1020,8 @@ function renderAdminBoardView() {
         <span class="leg"><i class="sw ac">+</i>通过</span>
         <span class="leg"><i class="sw wa">-</i>未通过</span>
         <span class="leg"><i class="sw pend">…</i>Pending...</span>
+        ${canSettleBoard ? `<button class="btn green sm" id="ab-settle-rating">一键结算 Rating</button>` : ''}
+        ${ratingApplied ? `<button class="btn gray sm" id="ab-unsettle-rating">撤销结算</button>` : ''}
         <button class="btn ghost sm" id="ab-refresh">刷新</button>
       </div>
     </div>
@@ -761,6 +1057,8 @@ function renderAdminBoardView() {
       <tr>
         <th class="col-rank">排名</th>
         <th class="name">选手</th>
+        <th class="col-exp" title="按赛前 Rating 从高到低排序的预期排名">预期</th>
+        ${ratingApplied ? '<th class="col-rchg">Rating 变化</th>' : ''}
         <th class="col-solved">解题</th>
         <th class="col-penalty">罚时</th>
         ${probHeaders}
@@ -803,10 +1101,28 @@ function renderAdminBoardView() {
       ? `<span class="rank-badge r${r.rank}">${r.rank}</span>`
       : String(r.rank);
     const userClickable = r.totalSubs == null || r.totalSubs > 0;
+    const tier = ratingTierInfo(r.rating, r.ratedContests);
+    const nameHtml = r.accountId
+      ? `<a class="name-text rt-${esc(tier.key)} clickable" href="profile.html?id=${encodeURIComponent(r.accountId)}" target="_blank" rel="noopener" title="查看 ${esc(r.username)} 的个人主页">${esc(r.username)}</a>`
+      : (userClickable
+        ? `<span class="name-text rt-${esc(tier.key)} clickable" data-sub-user="${r.userId}" role="button" tabindex="0">${esc(r.username)}</span>`
+        : `<span class="name-text rt-${esc(tier.key)}">${esc(r.username)}</span>`);
+    const isUnratedInRated = isRated && !r.isRatedEntry;
+    const expRank = isUnratedInRated
+      ? '<span style="color:var(--muted);font-size:11.5px;font-weight:600">Unrated</span>'
+      : (r.expectedRank != null ? `#${r.expectedRank}` : '—');
+    const expTip = isUnratedInRated
+      ? '该选手本场选择 Unrated 参赛，不参与 Rating 预期排名与结算'
+      : `预期排名 #${r.expectedRank || '—'} · 赛前 Rating ${r.preRating != null ? r.preRating : 0}（期望名次 ${r.expectedSeed || '—'}）`;
+    const rchgTd = ratingApplied
+      ? `<td class="rchg">${r.ratingChange ? `${fmtRatingDelta(r.ratingChange.delta)}<div class="rchg-sub">${r.ratingChange.oldRating}→${r.ratingChange.newRating}</div>` : (isUnratedInRated ? '<span style="color:var(--muted);font-size:11.5px">Unrated</span>' : '<span style="color:var(--muted)">—</span>')}</td>`
+      : '';
     return `
       <tr class="${trCls}">
         <td class="rank">${rankHtml}</td>
-        <td class="name" title="${esc(r.username)}${userClickable ? ' · 点击查看该选手全部提交' : ''}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button><span class="name-text${userClickable ? ' clickable' : ''}"${userClickable ? ` data-sub-user="${r.userId}" role="button" tabindex="0"` : ''}>${esc(r.username)}</span></span></td>
+        <td class="name" title="${esc(r.username)}${r.accountId ? ' · 点击进入个人主页' : (userClickable ? ' · 点击查看该选手全部提交' : '')}"><span class="name-wrap"><button type="button" class="follow-star${isFollowed ? ' active' : ''}" data-follow-name="${esc(r.username)}" aria-label="${isFollowed ? '取消关注' : '关注'} ${esc(r.username)}" title="${isFollowed ? '点击取消关注' : '点击关注该选手'}">${isFollowed ? '★' : '☆'}</button>${nameHtml}</span></td>
+        <td class="exp-rank" title="${esc(expTip)}">${expRank}</td>
+        ${rchgTd}
         <td class="solved${r.solved === 0 ? ' zero' : ''}">${r.solved}</td>
         <td class="penalty">${Math.floor(r.penalty)}</td>
         ${cells}
@@ -817,6 +1133,8 @@ function renderAdminBoardView() {
     <tfoot>
       <tr>
         <td class="foot-label" colspan="2">汇总统计</td>
+        <td>—</td>
+        ${ratingApplied ? '<td>已结算</td>' : ''}
         <td><span class="foot-ac">${totalAc}</span></td>
         <td class="foot-sep">${totalSub} 次</td>
         ${sb.problems.map(p => {
@@ -831,6 +1149,10 @@ function renderAdminBoardView() {
   el.innerHTML = `${toolbar}<div class="board-scroll"><table class="board">${head}<tbody>${rows}</tbody>${foot}</table></div>`;
   const refreshBtn = el.querySelector('#ab-refresh');
   if (refreshBtn) refreshBtn.addEventListener('click', renderBoard);
+  const settleBtn = el.querySelector('#ab-settle-rating');
+  if (settleBtn) settleBtn.addEventListener('click', () => settleContestRating(contestId, settleBtn));
+  const unsettleBtn = el.querySelector('#ab-unsettle-rating');
+  if (unsettleBtn) unsettleBtn.addEventListener('click', () => unsettleContestRating(contestId, unsettleBtn));
 
   const followInput = el.querySelector('#ab-follow-input');
   const followAddBtn = el.querySelector('#ab-follow-add');
